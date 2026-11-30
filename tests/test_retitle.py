@@ -184,12 +184,15 @@ class ApplierTest(Case):
             self.assertIsNone((await self.row(AiResult)).applied_at, options)
 
     async def test_fallback_title_is_not_put_but_chapters_are(self):
+        self.youtube.snippets["yt1"]["title"] = "Переименовано владельцем"
         await self.prepare(from_model=False)
         await retitle.Applier(self.app).tick()
         [(_, title, description)] = self.youtube.updates
-        self.assertEqual(title, "Dota 2 | Стрим | Часть 1 | Стример")
+        self.assertEqual(title, "Переименовано владельцем")
         self.assertIn("Главы:", description)
         self.assertNotIn("Было:", self.app.sent[0].text)
+        # прочитанное с YouTube в базу не переносится
+        self.assertEqual((await self.row()).title, "Dota 2 | Стрим | Часть 1 | Стример")
 
     async def test_title_without_chapters(self):
         await self.prepare(rows=None)

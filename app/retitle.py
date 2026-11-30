@@ -101,7 +101,8 @@ async def apply(app: App, segment_id: int) -> bool:
         async with app.sessions() as session, session.begin():
             values = {"applied_at": utcnow(), "error": None}
             await session.execute(update(AiResult).where(AiResult.segment_id == segment_id).values(**values))
-            if changed:
+            # В базу идёт только название, поставленное ботом: прочитанное с YouTube здесь никто не обновлял бы
+            if changed and title != old_title:
                 await session.execute(update(Segment).where(Segment.id == segment_id).values(title=title))
     finally:
         _applying.discard(segment_id)
