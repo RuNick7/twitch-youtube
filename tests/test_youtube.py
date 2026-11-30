@@ -235,3 +235,16 @@ class SnippetTest(unittest.IsolatedAsyncioTestCase):
         self.status = 403
         with self.assertRaises(yt.YouTubeError):
             await client.set_snippet("RT", "v1", {"categoryId": "20"}, "Новое", "")
+
+    async def test_thumbnail_upload(self):
+        client = await self.client([])
+        await client.set_thumbnail("RT", "v1", b"\xff\xd8jpeg")
+        [post] = self.requests
+        self.assertEqual((post.method, str(post.url).split("?")[0]), ("POST", yt.THUMBNAIL_URL))
+        self.assertEqual((post.url.params["videoId"], post.url.params["uploadType"]), ("v1", "media"))
+        self.assertEqual((post.headers["content-type"], post.headers["authorization"], post.read()),
+                         ("image/jpeg", "Bearer AT", b"\xff\xd8jpeg"))
+        self.status = 403
+        with self.assertRaises(yt.YouTubeError) as error:
+            await client.set_thumbnail("RT", "v1", b"x")
+        self.assertEqual((error.exception.status, error.exception.reason), (403, "forbidden"))

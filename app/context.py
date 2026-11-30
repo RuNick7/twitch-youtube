@@ -10,8 +10,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
-from aiogram.types import InlineKeyboardMarkup, Message, ReplyParameters
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
+from aiogram.types import BufferedInputFile, InlineKeyboardMarkup, Message, ReplyParameters
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .config import Settings, streamer_settings
@@ -37,6 +37,7 @@ class App:
     shorts_wake: asyncio.Event = field(default_factory=asyncio.Event)  # будит проверку клипов для Shorts
     ai_wake: asyncio.Event = field(default_factory=asyncio.Event)  # будит разбор записей нейросетями
     apply_wake: asyncio.Event = field(default_factory=asyncio.Event)  # будит постановку названий на ролики
+    thumb_wake: asyncio.Event = field(default_factory=asyncio.Event)  # будит постановку превью на ролики
     ytdlp_version: str = "?"
     # Для /status, по ID стримера: что видно на его канале и название идущего стрима, если он идёт
     watch_states: dict[int, str] = field(default_factory=dict)
@@ -47,6 +48,7 @@ class App:
     # Стримеры, которых владелец добавляет командой /add и ещё не подтвердил их разрешение: логин → (имя канала, имя для названий)
     pending_adds: dict[str, tuple[str, str | None]] = field(default_factory=dict)
     tasks: set[asyncio.Task] = field(default_factory=set)
+    warned: set[str] = field(default_factory=set)  # о чём уже сообщали в этом запуске, чтобы не повторяться
 
     @property
     def owner_id(self) -> int | None:
@@ -89,6 +91,19 @@ class App:
                 return None
         log.error("Не удалось отправить сообщение в Telegram")
         return None
+
+    async def notify_photo(self, picture: bytes, caption: str, *, reply_to: int | None = None) -> None:
+        """Картинка с подписью без звука; не отправилась — только запись в лог: повторять незачем."""
+        if self.owner_id is None:
+            return
+        reply = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True) if reply_to else None
+        try:
+            await self.bot.send_photo(
+                self.owner_id, BufferedInputFile(picture, "preview.jpg"), caption=caption,
+                reply_parameters=reply, disable_notification=True,
+            )
+        except TelegramAPIError as exc:  # любой отказ Telegram: превью на ролике уже стоит
+            log.warning("Не удалось отправить картинку в Telegram: %s", exc)
 
     async def refresh_segment(self, segment_id: int) -> None:
         """Перерисовывает сообщение сегмента под его текущий статус."""

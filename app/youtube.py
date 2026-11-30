@@ -19,6 +19,7 @@ REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 # youtube.upload в device flow недоступен, а youtube покрывает загрузку и изменение видео
 SCOPE = "https://www.googleapis.com/auth/youtube"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
+THUMBNAIL_URL = "https://www.googleapis.com/upload/youtube/v3/thumbnails/set"
 # Поля snippet, которые videos.update стёр бы, если их не передать
 SNIPPET_KEPT = ("categoryId", "defaultLanguage", "defaultAudioLanguage", "tags")
 API_URL = "https://www.googleapis.com/youtube/v3"
@@ -411,6 +412,23 @@ class YouTubeClient:
         snippet.update(title=title, description=description)
         resp = await self._api(
             "PUT", "videos", refresh_token, params={"part": "snippet"}, json={"id": video_id, "snippet": snippet}
+        )
+        if resp.status_code != 200:
+            raise _error(resp)
+
+    async def set_thumbnail(self, refresh_token: str, video_id: str, picture: bytes) -> None:
+        """Ставит на ролик свою обложку (JPEG, не больше 2 МБ). 50 единиц квоты.
+
+        403 forbidden — каналу свои обложки не разрешены (нужно подтвердить телефон в YouTube Studio),
+        429 uploadRateLimitExceeded — слишком много обложек за короткое время.
+        """
+        resp = await self._request(
+            "POST",
+            THUMBNAIL_URL,
+            refresh_token,
+            params={"videoId": video_id, "uploadType": "media"},
+            headers={"Content-Type": "image/jpeg"},
+            content=picture,
         )
         if resp.status_code != 200:
             raise _error(resp)

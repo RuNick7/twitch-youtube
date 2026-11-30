@@ -15,18 +15,22 @@ from .ui import accept_action, confirm_keyboard, render_consent
 
 # 1 — загрузка и публикация роликов, 2 — плейлисты по категориям, 3 — Shorts из клипов,
 # 4 — автопубликация роликов с ограничением 18+ и блокировкой в немногих странах,
-# 5 — названия и главы роликов от нейросети по расшифровке речи
-CONSENT_VERSION = 5
+# 5 — названия и главы роликов от нейросети по расшифровке речи,
+# 6 — превью роликов: фон от нейросети и фото стримера из трансляции
+CONSENT_VERSION = 6
 PLAYLISTS_SINCE = 2
 SHORTS_SINCE = 3
 RESTRICTED_SINCE = 4
 AI_SINCE = 5
+THUMBS_SINCE = 6
 # Что нового в версии: это бот перечисляет, когда просит принять обновлённую политику
 CHANGES = {
     PLAYLISTS_SINCE: "раскладывает опубликованные ролики по плейлистам категорий",
     SHORTS_SINCE: "делает Shorts из самых просматриваемых клипов канала",
     RESTRICTED_SINCE: "сам публикует ролики с ограничением 18+ и с блокировкой в немногих странах",
     AI_SINCE: "ставит на ролики названия и главы, которые нейросети придумывают по речи стрима",
+    THUMBS_SINCE: "ставит на ролики превью: фон с надписью рисует нейросеть, а поверх бот накладывает фото стримера "
+    "из трансляции",
 }
 
 
@@ -43,6 +47,7 @@ async def accept(app: App, streamer_id: int, version: int = CONSENT_VERSION) -> 
     app.sync_wake.set()
     app.shorts_wake.set()
     app.apply_wake.set()
+    app.thumb_wake.set()
 
 
 async def prompt_update(app: App) -> None:

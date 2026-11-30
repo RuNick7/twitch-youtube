@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     # Оценку расходов сверяем с ai_daily_limit_usd, остальное разбирается на следующий день
     ai_enabled: bool = True
     ai_apply: bool = True
+    # Превью роликов: фон с надписью рисует модель изображений через OpenRouter, поверх накладывается фото
+    # стримера из data/faces/<логин>/. Нужны ai_apply и согласие с политикой; расход идёт в ai_daily_limit_usd
+    ai_thumbnails: bool = True
     ai_daily_limit_usd: float = 0.5
     openrouter_api_key: str = ""
     groq_api_key: str = ""
@@ -159,6 +162,7 @@ STREAMER_FIELDS = (
     "warn_categories",
     "ai_enabled",
     "ai_apply",
+    "ai_thumbnails",
 )
 _ADAPTERS = {name: TypeAdapter(Settings.model_fields[name].annotation) for name in STREAMER_FIELDS}
 
