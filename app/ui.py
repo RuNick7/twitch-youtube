@@ -164,12 +164,20 @@ def render_consent(settings: Settings, streamer_name: str, changes: list[str] | 
         if settings.ai_enabled and settings.ai_apply
         else ""
     )
+    thumbnails = (
+        "• ставить на загруженные им ролики превью: фон с надписью рисует нейросеть (описание уходит в OpenRouter, "
+        "поставщик Google), а поверх бот накладывает фото стримера из трансляции — с разрешения стримера; само фото "
+        "нейросетям не передаётся;\n"
+        if settings.ai_enabled and settings.ai_apply and settings.ai_thumbnails
+        else ""
+    )
     return (
         f"{header}"
         "С доступом к каналу AutoVOD будет:\n"
         f"• загружать на него сегменты стримов {escape(streamer_name)} приватными роликами;\n"
         f"• {publishing};\n"
         f"{naming}"
+        f"{thumbnails}"
         f"{playlists}"
         f"{shorts}"
         "• проверять состояние загруженных им роликов и созданных плейлистов.\n\n"

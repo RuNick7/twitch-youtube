@@ -18,13 +18,14 @@ from pathlib import Path
 
 from sqlalchemy import delete, func, select, update
 
-from . import retitle
-from .ai import audio, chapters, claude, pipeline, timeline, titles, transcript
+from . import faces, retitle
+from .ai import audio, chapters, claude, pipeline, thumbnail, timeline, titles, transcript
 from .ai.recognizer import Recognizer
 from .config import Settings
 from .consent import AI_SINCE, accepted_version
 from .context import App
 from .db import KV, AiResult, AiSpend, AiTask, Segment, Status, Streamer, Vod, get_spans, utcnow
+from .segments import TITLE_SEPARATOR
 from .ui import command_for, streamer_prefix
 
 log = logging.getLogger(__name__)
@@ -74,6 +75,24 @@ async def spend(app: App, vod_id: str, kind: str, usd: float) -> None:
         session.add(AiSpend(day=today(app), vod_id=vod_id, kind=kind, usd=usd))
 
 
+async def notify_limit(app: App) -> None:
+    """О выбранном лимите — одно сообщение в день."""
+    day = today(app)
+    async with app.sessions() as session, session.begin():
+        row = await session.get(KV, LIMIT_NOTICE_KEY)
+        if row and row.value == day:
+            return
+        if row:
+            row.value = day
+        else:
+            session.add(KV(key=LIMIT_NOTICE_KEY, value=day))
+    await app.notify(
+        f"🤖 Дневной лимит нейросетей ${app.settings.ai_daily_limit_usd:.2f} выбран "
+        f"(сегодня ${await spent_today(app):.2f}). Разбор и превью продолжатся завтра с места остановки.",
+        silent=True,
+    )
+
+
 async def status_text(app: App) -> str:
     """Строка о нейросетях для /status и /ai."""
     settings = app.settings
@@ -96,6 +115,8 @@ async def queue(app: App, vod_id: str) -> None:
     не хранится и оплачивается снова, а от неудачного — используется."""
     segment_ids = select(Segment.id).where(Segment.vod_id == vod_id)
     async with app.sessions() as session, session.begin():
+        for segment_id in (await session.scalars(segment_ids)).all():  # готовые превью по прежним предложениям
+            faces.preview_path(app.settings, segment_id).unlink(missing_ok=True)
         await session.execute(delete(AiResult).where(AiResult.segment_id.in_(segment_ids)))
         task = await session.get(AiTask, vod_id)
         if task is None:
@@ -163,7 +184,7 @@ class Analyst:
             await self._analyze(vod_id)
         except LimitReached:
             await self._update(vod_id, retry_at=next_day(self.app))
-            await self._notify_limit()
+            await notify_limit(self.app)
         except Exception as exc:  # noqa: BLE001 — любой сбой: повторить позже, а не уронить бота
             log.warning("Разбор записи %s не удался: %s", vod_id, exc, exc_info=True)
             attempts += 1
@@ -183,23 +204,6 @@ class Analyst:
     async def _ensure_budget(self, need: float) -> None:
         if await spent_today(self.app) + need > self.app.settings.ai_daily_limit_usd:
             raise LimitReached
-
-    async def _notify_limit(self) -> None:
-        """О выбранном лимите — одно сообщение в день."""
-        day = today(self.app)
-        async with self.app.sessions() as session, session.begin():
-            row = await session.get(KV, LIMIT_NOTICE_KEY)
-            if row and row.value == day:
-                return
-            if row:
-                row.value = day
-            else:
-                session.add(KV(key=LIMIT_NOTICE_KEY, value=day))
-        await self.app.notify(
-            f"🤖 Дневной лимит нейросетей ${self.app.settings.ai_daily_limit_usd:.2f} выбран "
-            f"(сегодня ${await spent_today(self.app):.2f}). Разбор продолжится завтра с места остановки.",
-            silent=True,
-        )
 
     async def _analyze(self, vod_id: str) -> None:
         app = self.app
@@ -259,7 +263,10 @@ class Analyst:
                     found, _ = await pipeline.analyze_segment(
                         ask, context, phrases, category=seg.category, spans=spans, part=seg.part, effort=EFFORT
                     )
-                await self._report(seg.id, vod, streamer, found)
+                spec = None
+                if found is not None and faces.wanted(app.config(streamer)) and await faces.find(app, streamer):
+                    spec = await self._preview_spec(ask, seg, vod, streamer, found)
+                await self._report(seg.id, vod, streamer, found, spec)
         finally:
             close = getattr(client, "close", None)
             if close:
@@ -303,7 +310,24 @@ class Analyst:
         cache.write_text(json.dumps(state, ensure_ascii=False))
         return phrases
 
-    async def _report(self, segment_id: int, vod: Vod, streamer: Streamer, found: pipeline.Analysis | None) -> None:
+    async def _preview_spec(
+        self, ask, seg: Segment, vod: Vod, streamer: Streamer, found: pipeline.Analysis
+    ) -> thumbnail.Spec | None:
+        """Надпись, эмоция и сцена для превью. Не вышло — ролик остаётся без превью, разбор не повторяется."""
+        title = titles.compose(
+            found.headline, seg.stream_title or vod.title, seg.category, streamer.public_name, seg.part
+        ).split(TITLE_SEPARATOR)[0]
+        try:
+            spec, _ = await thumbnail.suggest(ask, category=seg.category, title=title, moments=found.moments)
+        except claude.ClaudeError as exc:
+            log.warning("Описание превью для сегмента %s не получилось: %s", seg.id, exc)
+            return None
+        return spec
+
+    async def _report(
+        self, segment_id: int, vod: Vod, streamer: Streamer, found: pipeline.Analysis | None,
+        spec: thumbnail.Spec | None = None,
+    ) -> None:
         """Сохраняет предложение. Если бот ставит названия сам, сообщение пришлёт retitle после постановки."""
         async with self.app.sessions() as session:
             # свежие: номер сообщения и согласие с политикой могли появиться только что
@@ -324,9 +348,11 @@ class Analyst:
                     title=title,
                     from_model=from_model,
                     chapters=json.dumps(rows, ensure_ascii=False) if rows else None,
+                    thumb_spec=thumbnail.dump(spec) if spec else None,
                 )
             )
         self.app.apply_wake.set()
+        self.app.thumb_wake.set()
         if automatic and (from_model or rows):
             return
         note = (

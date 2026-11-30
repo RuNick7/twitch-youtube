@@ -13,7 +13,7 @@ from aiogram.filters import BaseFilter, Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy import func, select
 
-from . import analyst, consent, limits, retitle, streamers
+from . import analyst, consent, faces, limits, retitle, streamers, thumbs
 from .config import describe_settings
 from .context import App
 from .db import (
@@ -194,11 +194,12 @@ async def ai_command(message: Message, command: CommandObject, app: App) -> None
         await message.answer(f"Нейросети {reason}.")
         return
     changing = retitle.applies(app.config(streamer), streamer)
+    pictures = thumbs.applies(app.config(streamer), streamer) and await faces.find(app, streamer)
     await analyst.queue(app, vod_id)
     await message.answer(
         "🤖 Разберу запись. "
         + (
-            "Названия роликов этой записи на YouTube заменю, главы добавлю в описания."
+            f"Названия роликов этой записи на YouTube заменю, главы добавлю в описания{', превью поставлю' if pictures else ''}."
             if changing
             else "Пришлю предложения по каждому ролику, на YouTube они не изменятся."
         )
@@ -738,6 +739,16 @@ async def _streamer_status(app: App, streamer: Streamer, titled: bool) -> list[s
         naming = "ждут согласия с обновлённой политикой конфиденциальности"
     else:
         naming = "названия и главы ставятся на YouTube"
+    if not faces.wanted(settings):
+        previews = "выключены"
+    elif not await faces.find(app, streamer):
+        previews = f"нет фото в data/faces/{escape(streamer.login)}"
+    elif not streamer.youtube_token:
+        previews = "YouTube-канал не подключён"
+    elif not thumbs.applies(settings, streamer):
+        previews = "ждут согласия с обновлённой политикой конфиденциальности"
+    else:
+        previews = "ставятся на YouTube"
     resume = command_for("/resume", streamer, app.several)
     return [
         *([f"<b>{streamer_tag(streamer)}</b>"] if titled else []),
@@ -749,6 +760,7 @@ async def _streamer_status(app: App, streamer: Streamer, titled: bool) -> list[s
         f"Автопубликация: {publishing}",
         f"Плейлисты: {playlists}",
         f"Названия от нейросети: {naming}",
+        f"Превью: {previews}",
         f"Сегменты: {segments or 'пока нет'}",
         f"Shorts: {shorts}",
     ]

@@ -193,6 +193,12 @@ class AiResult(Base):
     attempts: Mapped[int | None]
     retry_at: Mapped[datetime | None]
     error: Mapped[str | None] = mapped_column(Text)
+    # Превью (thumbs.py): описание от Claude (JSON ai/thumbnail.Spec) и постановка картинки на ролик
+    thumb_spec: Mapped[str | None] = mapped_column(Text)
+    thumb_applied_at: Mapped[datetime | None]
+    thumb_attempts: Mapped[int | None]
+    thumb_retry_at: Mapped[datetime | None]
+    thumb_error: Mapped[str | None] = mapped_column(Text)
 
 
 class AiSpend(Base):

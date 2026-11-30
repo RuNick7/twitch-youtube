@@ -17,7 +17,7 @@ try:
     from app.ai import chapters, pipeline
     from app.checker import Checker
     from app.config import Settings
-    from app.consent import AI_SINCE, CHANGES, CONSENT_VERSION
+    from app.consent import AI_SINCE, CHANGES, CONSENT_VERSION, THUMBS_SINCE
     from app.context import App
     from app.db import AiResult, AiTask, Segment, Status, Streamer, Vod, as_utc, init_db, make_engine, utcnow
     from app.segments import DESCRIPTION_MAX_BYTES
@@ -386,8 +386,13 @@ class ConsentTest(unittest.TestCase):
             self.assertIn(words, text)
         off = settings.model_copy(update={"ai_apply": False})
         self.assertNotIn("Anthropic", render_consent(off, "Стример"))
-        self.assertEqual((CONSENT_VERSION, AI_SINCE), (5, 5))
+        self.assertEqual((CONSENT_VERSION, AI_SINCE, THUMBS_SINCE), (6, 5, 6))
         self.assertIn("названия и главы", CHANGES[AI_SINCE])
+        self.assertIn("фото стримера", CHANGES[THUMBS_SINCE])
+        for words in ("превью", "фото стримера", "нейросетям не передаётся"):
+            self.assertIn(words, text)
+        without = settings.model_copy(update={"ai_thumbnails": False})
+        self.assertNotIn("превью", render_consent(without, "Стример"))
 
 
 if __name__ == "__main__":
