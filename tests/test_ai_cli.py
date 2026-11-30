@@ -36,9 +36,10 @@ async def fake_ask(client, *, system, user, schema, model, max_tokens, effort):
         start, end = re.search(r"Участок для разметки: (\S+)–(\S+)", user).groups()
         data = {"moments": [{"start": start, "end": end, "kind": "game" if "Minecraft" in user else "talk",
                              "topic": "строят базу" if "Minecraft" in user else "болтают с чатом", "confidence": "high"}]}
+    elif "chapters" in schema["properties"]:
+        data = {"chapters": [{"chapter": 0, "title": "Начало"}]}
     else:
-        topics = ["постройка базы", "планы"] if "Категория Twitch: Minecraft" in user else []
-        data = {"chapters": [{"moment": 0, "title": "Начало"}], "topics": topics}
+        data = {"parts": ["базу чуть не смыло!"] if "Категория Twitch: Minecraft" in user else []}
     return data, claude.Usage(1, 2000, 200, 0.0003, 50)
 
 
@@ -81,15 +82,15 @@ class AnalyzeCliTest(unittest.TestCase):
         self.assertIn("короче 7 минут", dota["skipped"])
         self.assertEqual(jc["moments"][0]["topic"], "болтают с чатом")
         self.assertEqual(jc["title"], "Большой стрим | Just Chatting | ZakvielChannel")  # тем нет: название стрима
-        self.assertEqual(jc["topics"], [])
-        self.assertEqual(mc["title"], "Постройка базы, планы | Minecraft | ZakvielChannel")
+        self.assertEqual(jc["headline"], [])
+        self.assertEqual(mc["title"], "Базу чуть не смыло! | Minecraft | ZakvielChannel")
         self.assertEqual(mc["title_now"], "Minecraft | Большой стрим | ZakvielChannel")
         # Minecraft идёт с 1:35 до 3:00, а расшифровка — до 2:00: участок расшифрован частично
         self.assertAlmostEqual(mc["moments"][0]["end"], 119 * 60 + 5)
         # у Just Chatting два окна по часу и название, у Minecraft одно окно и название
-        self.assertEqual(result["usage"]["requests"], 5)
+        self.assertEqual(result["usage"]["requests"], 6)  # у разговора без тем название спрашивается дважды
         self.assertEqual(result["effort"], "medium")
-        self.assertIn("Расход: запросов 5", output)
+        self.assertIn("Расход: запросов 6", output)
 
     def test_joined_segment_is_marked_up_span_by_span(self):
         phrases = [transcript.Phrase(t * 60.0, t * 60.0 + 5, f"фраза {t}") for t in range(180)]
@@ -107,17 +108,19 @@ class AnalyzeCliTest(unittest.TestCase):
             self.assertTrue(found["end"] <= 3600 or found["start"] >= 4200, found)
         self.assertEqual({m["start"] for m in chat["moments"]}, {0.0, 4200.0})
         self.assertEqual(chat["coverage"], 1.0)
-        self.assertEqual(result["usage"]["requests"], 6)  # три окна разговора, Minecraft и два запроса глав
+        self.assertEqual(result["usage"]["requests"], 7)  # три окна разговора, Minecraft и названия (у разговора с повтором); глав из двух моментов не бывает
 
     def test_chapters_are_printed_and_saved(self):
         async def ask(client, *, system, user, schema, model, max_tokens, effort):
             if "chapters" in schema["properties"]:
-                data = {"chapters": [{"moment": 0, "title": "Приветствие"}, {"moment": 1, "title": "Баланс игры"},
-                                     {"moment": 2, "title": "Экзамен на права"}], "topics": ["баланс", "экзамен"]}
+                data = {"chapters": [{"chapter": 0, "title": "Приветствие"}, {"chapter": 1, "title": "Баланс игры"},
+                                     {"chapter": 2, "title": "Экзамен на права"}]}
             elif "moments" in schema["properties"]:
                 start, end = re.search(r"Участок для разметки: (\S+)–(\S+)", user).groups()
                 rows = [(start, "0:10:00", "приветствие"), ("0:10:00", "0:30:00", "баланс"), ("0:30:00", end, "экзамен")]
                 data = {"moments": [{"start": a, "end": b, "kind": "talk", "topic": t, "confidence": "high"} for a, b, t in rows]}
+            else:
+                data = {"parts": ["баланс", "экзамен"]}
             return data, claude.Usage(1, 100, 10, 0.0001)
 
         info = vod_info(duration=HOUR, chapters=[{"start_time": 0, "end_time": HOUR, "title": "Just Chatting"}])
@@ -128,7 +131,7 @@ class AnalyzeCliTest(unittest.TestCase):
         self.assertEqual(row["title"], "Баланс, экзамен | Just Chatting | ZakvielChannel")
         self.assertIn("(из них размышления 0)", output)
         self.assertEqual(row["chapters"][1], {"at": 600.0, "source": 600.0, "title": "Баланс игры"})
-        self.assertEqual(json.loads((self.folder / "analysis.json").read_text())["usage"]["requests"], 3)  # два окна и главы с темами
+        self.assertEqual(json.loads((self.folder / "analysis.json").read_text())["usage"]["requests"], 3)  # разметка, главы и название
 
     def test_no_join_makes_a_video_for_each_return_to_a_category(self):
         phrases = [transcript.Phrase(t * 60.0, t * 60.0 + 5, f"фраза {t}") for t in range(180)]
@@ -175,7 +178,7 @@ class AnalyzeCliTest(unittest.TestCase):
 
         async def failing_ask(client, **kwargs):
             calls.append(1)
-            if len(calls) > 3:  # первый сегмент (2 окна и название) проходит, на втором запросе второго — сбой
+            if len(calls) > 4:  # первый сегмент (2 окна, название и его повтор) проходит, на втором — сбой
                 raise claude.ClaudeError("Anthropic не принял ключ")
             return await fake_ask(client, **kwargs)
 

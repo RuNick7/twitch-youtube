@@ -19,6 +19,8 @@ REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 # youtube.upload в device flow недоступен, а youtube покрывает загрузку и изменение видео
 SCOPE = "https://www.googleapis.com/auth/youtube"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
+# Поля snippet, которые videos.update стёр бы, если их не передать
+SNIPPET_KEPT = ("categoryId", "defaultLanguage", "defaultAudioLanguage", "tags")
 API_URL = "https://www.googleapis.com/youtube/v3"
 
 CHUNK_ALIGN = 256 * 1024  # размер куска должен быть кратен 256 КБ
@@ -389,6 +391,29 @@ class YouTubeClient:
         if resp.status_code != 200:
             raise _error(resp)
         return resp.json().get("status") or {}
+
+    async def snippet(self, refresh_token: str, video_id: str) -> dict | None:
+        """Название, описание и другие тексты ролика; None — ролика нет. 1 единица квоты."""
+        resp = await self._api("GET", "videos", refresh_token, params={"part": "snippet", "id": video_id})
+        if resp.status_code != 200:
+            raise _error(resp)
+        items = resp.json().get("items") or []
+        return (items[0].get("snippet") or {}) if items else None
+
+    async def set_snippet(
+        self, refresh_token: str, video_id: str, current: dict, title: str, description: str
+    ) -> None:
+        """Меняет название и описание ролика. 50 единиц квоты.
+
+        videos.update заменяет snippet целиком, поэтому остальные изменяемые поля переносятся из текущего.
+        """
+        snippet = {key: current[key] for key in SNIPPET_KEPT if key in current}
+        snippet.update(title=title, description=description)
+        resp = await self._api(
+            "PUT", "videos", refresh_token, params={"part": "snippet"}, json={"id": video_id, "snippet": snippet}
+        )
+        if resp.status_code != 200:
+            raise _error(resp)
 
     # --- плейлисты ---
 

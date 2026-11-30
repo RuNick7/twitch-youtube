@@ -10,6 +10,7 @@ from html import escape
 import httpx
 from sqlalchemy import select
 
+from . import retitle
 from .checks import FAILED, READY, REJECTED, failure_reason, processing_state, youtube_notes, youtube_warnings
 from .consent import RESTRICTED_SINCE, accepted_version
 from .config import Settings
@@ -146,6 +147,9 @@ class Checker:
                 )
                 return
             if await is_paused(app, streamer.id):
+                await update_segment(app, seg.id, check_at=now + RECHECK)
+                return
+            if await retitle.before_publish(app, seg, streamer):
                 await update_segment(app, seg.id, check_at=now + RECHECK)
                 return
             await publish(app, seg.id, notes=youtube_notes(item, **allowed))

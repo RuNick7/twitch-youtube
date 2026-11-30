@@ -158,11 +158,18 @@ def render_consent(settings: Settings, streamer_name: str, changes: list[str] | 
         if settings.shorts
         else ""
     )
+    naming = (
+        "• менять названия загруженных им роликов и добавлять главы в описание: их придумывают нейросети по речи "
+        "стрима, для этого звук записи уходит в OpenRouter (или Groq), а расшифровка — в Anthropic;\n"
+        if settings.ai_enabled and settings.ai_apply
+        else ""
+    )
     return (
         f"{header}"
         "С доступом к каналу AutoVOD будет:\n"
         f"• загружать на него сегменты стримов {escape(streamer_name)} приватными роликами;\n"
         f"• {publishing};\n"
+        f"{naming}"
         f"{playlists}"
         f"{shorts}"
         "• проверять состояние загруженных им роликов и созданных плейлистов.\n\n"

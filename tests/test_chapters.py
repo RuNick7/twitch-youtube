@@ -12,8 +12,8 @@ def moment(start, end, topic="тема", kind="talk"):
     return Moment(start, end, kind, topic, "high")
 
 
-def answer(*pairs, topics=()):
-    return {"chapters": [{"moment": number, "title": title} for number, title in pairs], "topics": list(topics)}
+def answer(*pairs):
+    return {"chapters": [{"chapter": number, "title": title} for number, title in pairs]}
 
 
 def chapter(at, title, source=None):
@@ -33,34 +33,73 @@ class PositionTest(unittest.TestCase):
         self.assertEqual(chapters.render([chapter(0, "Начало"), chapter(3750, "Конец")]), "00:00 Начало\n1:02:30 Конец")
 
 
-class ParseTest(unittest.TestCase):
-    moments = [moment(7000 + i * 300, 7300 + i * 300) for i in range(5)]
+class GroupTest(unittest.TestCase):
+    def topics(self, rows, **kwargs):
+        moments, at = [], 0
+        for topic, seconds in rows:
+            moments.append(moment(at, at + seconds, topic))
+            at += seconds
+        return [[m.topic for m in members] for members in chapters.group(moments, **kwargs)]
+
+    def test_every_moment_of_a_minute_starts_its_own_chapter(self):
+        self.assertEqual(self.topics([("а", 300), ("б", 60), ("в", 65)]), [["а"], ["б"], ["в"]])
+
+    def test_short_moments_join_the_previous_chapter_and_at_the_start_the_next(self):
+        self.assertEqual(self.topics([("а", 20), ("б", 300), ("в", 30), ("г", 90)]), [["а", "б", "в"], ["г"]])
+
+    def test_short_moments_that_add_up_to_a_minute_are_a_chapter(self):
+        self.assertEqual(self.topics([("а", 300), ("б", 35), ("в", 35), ("г", 90)]), [["а"], ["б", "в"], ["г"]])
+
+    def test_only_short_moments(self):
+        self.assertEqual(self.topics([("а", 20), ("б", 20)]), [["а", "б"]])
+        self.assertEqual(chapters.group([]), [])
+
+    def test_too_many_chapters_merge_the_shortest_ones_first(self):
+        rows = [("а", 600), ("б", 70), ("в", 90), ("г", 600), ("д", 80)]
+        self.assertEqual(self.topics(rows, max_count=3), [["а"], ["б", "в"], ["г", "д"]])
+        many = [moment(i * 60, i * 60 + 60, f"тема {i}") for i in range(200)]
+        grouped = chapters.group(many)
+        self.assertEqual(len(grouped), chapters.MAX_CHAPTERS)
+        self.assertEqual(sum(len(members) for members in grouped), 200)  # ни один момент не потерян
+
+
+class AssembleTest(unittest.TestCase):
     spans = [(6914, 8500)]
+    groups = [[moment(7000, 7300, "прокачка")], [moment(7300, 7360, "шутка"), moment(7360, 7900, "бой с боссом")],
+              [moment(7900, 8200, "финал")]]
 
-    def parse(self, data):
-        return chapters.parse_chapters(data, self.moments, self.spans)
+    def test_answers_are_cleaned(self):
+        data = {"chapters": [
+            "строка", {"chapter": "1", "title": "а"}, {"chapter": True, "title": "б"}, {"chapter": 9, "title": "в"},
+            {"chapter": -1, "title": "г"}, {"chapter": 0, "title": " Приветствие. "}, {"chapter": 0, "title": "Повтор"},
+            {"chapter": 1, "title": "Блять, опять лаги"},
+            {"chapter": 2, "title": "Очень длинное <b>название</b> главы, которое никак не помещается в одну строку описания"},
+        ]}
+        found = chapters.parse_titles(data, 3)
+        self.assertEqual((found[0], sorted(found)), ("Приветствие", [0, 2]))
+        self.assertLessEqual(len(found[2]), chapters.TITLE_MAX_CHARS)
+        self.assertNotIn("<", found[2])
+        self.assertEqual(chapters.parse_titles({}, 3), {})
+        self.assertEqual(chapters.parse_titles({"chapters": None}, 3), {})
 
-    def test_time_comes_from_the_moment_and_first_chapter_starts_the_video(self):
-        result = self.parse(answer((3, "Бой с боссом"), (1, "Прокачка")))
-        self.assertEqual(result, [VideoChapter(0, 6914, "Прокачка"), VideoChapter(7900 - 6914, 7900, "Бой с боссом")])
+    def test_time_comes_from_the_moments_and_the_first_chapter_starts_the_video(self):
+        result = chapters.assemble(self.groups, {0: "Прокачка", 1: "Босс", 2: "Финал"}, self.spans)
+        self.assertEqual(result, [VideoChapter(0, 6914, "Прокачка"), VideoChapter(7300 - 6914, 7300, "Босс"),
+                                  VideoChapter(7900 - 6914, 7900, "Финал")])
 
-    def test_garbage_duplicates_and_profanity_are_dropped(self):
-        result = self.parse({"chapters": [
-            "строка", {"moment": "1", "title": "а"}, {"moment": True, "title": "б"}, {"moment": 9, "title": "в"},
-            {"moment": -1, "title": "г"}, {"moment": 0, "title": " Приветствие. "}, {"moment": 0, "title": "Повтор"},
-            {"moment": 1, "title": "Блять, опять лаги"}, {"moment": 2, "title": "  "},
-            {"moment": 4, "title": "Очень длинное <b>название</b> главы, которое никак не помещается в строку"},
-        ]})
-        self.assertEqual([c.title for c in result][0], "Приветствие")
-        self.assertEqual(len(result), 2)
-        self.assertLessEqual(len(result[1].title), chapters.TITLE_MAX_CHARS)
-        self.assertNotIn("<", result[1].title)
-        self.assertEqual(self.parse({}), [])
-        self.assertEqual(self.parse({"chapters": None}), [])
+    def test_unnamed_chapter_takes_the_topic_of_its_longest_moment(self):
+        result = chapters.assemble(self.groups, {0: "Прокачка"}, self.spans)
+        self.assertEqual([c.title for c in result], ["Прокачка", "бой с боссом", "финал"])
+        rude = [[moment(7000, 7300, "блять")]]
+        self.assertEqual(chapters.assemble(rude, {}, self.spans)[0].title, "Продолжение стрима")
+
+    def test_same_names_in_a_row_are_one_chapter(self):
+        result = chapters.assemble(self.groups, {0: "Бой", 1: "бой", 2: "Финал"}, self.spans)
+        self.assertEqual([(c.at, c.title) for c in result], [(0, "Бой"), (986, "Финал")])
 
     def test_chapters_inside_a_cut_out_part_do_not_repeat_a_time(self):
-        moments = [moment(0, 300), moment(300, 600), moment(600, 900), moment(2000, 2300)]
-        result = chapters.parse_chapters(answer((0, "а"), (2, "б"), (3, "в")), moments, [(0, 600), (2000, 2300)])
+        groups = [[moment(0, 300)], [moment(600, 900)], [moment(2000, 2300)]]
+        result = chapters.assemble(groups, {0: "а", 1: "б", 2: "в"}, [(0, 600), (2000, 2300)])
         self.assertEqual([(c.at, c.title) for c in result], [(0, "а"), (600, "б")])
 
 
@@ -68,24 +107,30 @@ class FitTest(unittest.TestCase):
     def fit(self, rows, duration=1000, **kwargs):
         return [(c.at, c.title) for c in chapters.fit([chapter(at, title) for at, title in rows], duration, **kwargs)]
 
-    def test_short_chapter_joins_the_shorter_neighbor_and_takes_its_title(self):
+    def test_short_chapter_joins_the_shorter_neighbor_and_both_topics_stay_named(self):
         # «б» длится 40 с; слева 300 с, справа 160 с
-        self.assertEqual(self.fit([(0, "а"), (300, "б"), (340, "в"), (500, "г")]), [(0, "а"), (300, "в"), (500, "г")])
-        # а теперь короче сосед справа
-        self.assertEqual(self.fit([(0, "а"), (100, "б"), (560, "в"), (600, "г")], 800), [(0, "а"), (100, "б"), (560, "г")])
+        self.assertEqual(self.fit([(0, "а"), (300, "б"), (340, "в"), (500, "г")]), [(0, "а"), (300, "б · в"), (500, "г")])
+        # а теперь короче сосед слева
+        self.assertEqual(self.fit([(0, "а"), (100, "б"), (460, "в"), (500, "г")]), [(0, "а"), (100, "б · в"), (500, "г")])
+        self.assertEqual(self.fit([(0, "а"), (100, "б"), (560, "в"), (600, "г")], 800), [(0, "а"), (100, "б"), (560, "в · г")])
+
+    def test_names_that_do_not_fit_together_leave_the_longer_chapter_name(self):
+        long, other = "д" * 40, "е" * 30
+        self.assertEqual(self.fit([(0, "а"), (300, long), (340, other), (500, "г")]), [(0, "а"), (300, other), (500, "г")])
 
     def test_short_first_and_last_chapters(self):
-        self.assertEqual(self.fit([(0, "а"), (30, "б"), (300, "в"), (600, "г")]), [(0, "б"), (300, "в"), (600, "г")])
-        self.assertEqual(self.fit([(0, "а"), (300, "б"), (600, "в"), (980, "г")]), [(0, "а"), (300, "б"), (600, "в")])
+        self.assertEqual(self.fit([(0, "а"), (30, "б"), (300, "в"), (600, "г")]), [(0, "а · б"), (300, "в"), (600, "г")])
+        self.assertEqual(self.fit([(0, "а"), (300, "б"), (600, "в"), (980, "г")]), [(0, "а"), (300, "б"), (600, "в · г")])
+
+    def test_topic_longer_than_a_minute_keeps_its_chapter(self):
+        rows = [(0, "значки"), (200, "воскрешение и заточка"), (278, "ежедневные задания"), (377, "экзамен")]
+        self.assertEqual(self.fit(rows, 600), rows)
 
     def test_chain_of_short_chapters_leaves_none_short(self):
         result = chapters.fit([chapter(i * 40, f"тема {i}") for i in range(20)], 800)
         self.assertTrue(all(length >= chapters.MIN_CHAPTER_SEC for length in chapters.lengths(result, 800)), result)
         self.assertEqual(result[0].at, 0)
-
-    def test_topic_longer_than_a_minute_keeps_its_chapter(self):
-        rows = [(0, "значки"), (200, "воскрешение и заточка"), (278, "ежедневные задания"), (377, "экзамен")]
-        self.assertEqual(self.fit(rows, 600), rows)
+        self.assertTrue(all(len(c.title) <= chapters.TITLE_MAX_CHARS for c in result))
 
     def test_fewer_than_three_chapters_are_not_shown(self):
         self.assertEqual(self.fit([(0, "а"), (500, "б")]), [])
@@ -96,66 +141,62 @@ class FitTest(unittest.TestCase):
         many = [chapter(i * 120, "Длинное название главы про баланс игры") for i in range(200)]
         result = chapters.fit(many, 200 * 120)
         self.assertLessEqual(len(chapters.render(result).encode()), chapters.MAX_BYTES)
-        self.assertGreater(len(result), 30)
+        self.assertGreater(len(result), 40)
+        self.assertTrue(all("·" not in c.title for c in result))  # при нехватке места названия не склеиваются
+        short = chapters.fit([chapter(i * 100, f"тема {i}") for i in range(10)], 1000, max_bytes=100)
+        self.assertLessEqual(len(chapters.render(short).encode()), 100)
+        self.assertGreaterEqual(len(short), chapters.MIN_CHAPTERS)
+        self.assertTrue(all("·" not in c.title for c in short), short)
 
 
 class PromptTest(unittest.TestCase):
-    def test_new_topic_means_new_chapter(self):
-        self.assertIn("новая глава начинается, когда меняется тема разговора", chapters.SYSTEM)
-        self.assertIn("от 2 до 8 минут", chapters.SYSTEM)
+    def test_model_only_names_chapters_and_names_both_topics(self):
+        self.assertIn("Границы глав уже определены", chapters.SYSTEM)
+        self.assertIn("если внутри две разные темы, назови обе", chapters.SYSTEM)
+        self.assertIn("назови все главы", chapters.SYSTEM)
+        self.assertEqual(chapters.SCHEMA["properties"]["chapters"]["items"]["required"], ["chapter", "title"])
 
-    def test_topics_are_short_and_stories_come_before_routine(self):
-        self.assertIn("каждая тема — 1–2 слова и не длиннее 18 символов", chapters.SYSTEM)
-        self.assertIn("важнее рутины", chapters.SYSTEM)
-        self.assertEqual(chapters.SCHEMA["required"], ["chapters", "topics"])
-
-    def test_moments_are_listed_with_video_time(self):
-        text = chapters.build_user_prompt("Minecraft", [moment(2500, 2590, "строят базу", "game")], [(2444, 3000)])
+    def test_every_chapter_is_listed_with_its_topics(self):
+        text = chapters.build_user_prompt("Minecraft", [[moment(0, 90, "строят базу", "game"), moment(90, 120, "шутят")],
+                                                        [moment(120, 400, "бой", "game")]])
         self.assertIn("Категория Twitch: Minecraft", text)
-        self.assertIn("Длина ролика: 0:09:16", text)
-        self.assertIn("0. с 0:00:56, 1.5 мин, game, high: строят базу", text)
+        self.assertIn("Глава 0:\n  - 1.5 мин, game: строят базу\n  - 0.5 мин, talk: шутят\nГлава 1:\n  - 4.7 мин, game: бой", text)
 
 
 class SuggestTest(unittest.TestCase):
-    moments = [moment(i * 300, (i + 1) * 300, f"тема {i}") for i in range(10)]
-    spans = [(0, 3000)]
+    moments = [moment(i * 300, (i + 1) * 300, f"тема {i}") for i in range(5)]
+    spans = [(0, 1500)]
 
-    def run_suggest(self, *answers, moments=None, spans=None):
+    def run_suggest(self, *answers, moments=None):
         queue, calls = list(answers), []
 
         async def ask(**kw):
             calls.append(kw)
             return queue.pop(0), claude.Usage(1, 100, 10, 0.001)
 
-        found, topics, usage = asyncio.run(chapters.suggest(
-            ask, category="Just Chatting", moments=self.moments if moments is None else moments,
-            spans=spans or self.spans, effort="medium"))
-        self.topics = topics
+        found, usage = asyncio.run(chapters.suggest(
+            ask, category="Just Chatting", moments=self.moments if moments is None else moments, spans=self.spans,
+            effort="medium"))
         return found, usage, calls
 
-    def test_good_answer(self):
-        found, usage, calls = self.run_suggest(answer((0, "а"), (3, "б"), (6, "в"), topics=["замок", "сыр"]))
-        self.assertEqual([(c.at, c.title) for c in found], [(0, "а"), (900, "б"), (1800, "в")])
-        self.assertEqual((usage.requests, self.topics), (1, ["замок", "сыр"]))
+    def test_one_chapter_for_every_topic(self):
+        found, usage, calls = self.run_suggest(answer(*[(i, f"глава {i}") for i in range(5)]))
+        self.assertEqual([(c.at, c.title) for c in found], [(i * 300, f"глава {i}") for i in range(5)])
+        self.assertEqual(usage.requests, 1)
         self.assertEqual((calls[0]["schema"], calls[0]["system"], calls[0]["effort"]), (chapters.SCHEMA, chapters.SYSTEM, "medium"))
 
-    def test_answer_that_stops_halfway_is_requested_again_and_the_better_one_wins(self):
-        half = answer((0, "а"), (1, "б"), (2, "в"), topics=["начало"])
-        full = answer((0, "а"), (3, "б"), (6, "в"), topics=["весь ролик"])
-        found, usage, _ = self.run_suggest(half, full)
-        self.assertEqual(([c.at for c in found], usage.requests, self.topics), ([0, 900, 1800], 2, ["весь ролик"]))
-        found, usage, _ = self.run_suggest(half, answer())
-        self.assertEqual(([c.at for c in found], usage.requests, self.topics), ([0, 300, 600], 2, ["начало"]))
+    def test_partial_answer_is_requested_again_and_gaps_are_filled(self):
+        found, usage, _ = self.run_suggest(answer((0, "а"), (1, "б")), answer((1, "другое"), (2, "в"), (3, "г"), (4, "д")))
+        self.assertEqual(([c.title for c in found], usage.requests), (["а", "б", "в", "г", "д"], 2))
+        found, usage, _ = self.run_suggest(answer(), answer())
+        self.assertEqual(([c.title for c in found], usage.requests), ([f"тема {i}" for i in range(5)], 2))
+        found, usage, _ = self.run_suggest(answer((0, "а"), (1, "б"), (2, "в"), (3, "г")))
+        self.assertEqual((found[4].title, usage.requests), ("тема 4", 1))  # названы почти все: повтор не нужен
 
-    def test_short_video_has_topics_but_no_chapters(self):
-        found, usage, _ = self.run_suggest(answer((0, "а"), topics=["замок"]), moments=self.moments[:2], spans=[(0, 600)])
-        self.assertEqual((found, self.topics, usage.requests), ([], ["замок"], 1))
-        found, usage, _ = self.run_suggest(answer((0, "а"), topics=["замок"]), moments=self.moments[:2])
-        self.assertEqual(usage.requests, 1)  # длинная «глава» из двух моментов — не повод повторять
-
-    def test_no_moments_no_request(self):
-        found, usage, calls = self.run_suggest(moments=[])
-        self.assertEqual((found, self.topics, usage.requests, calls), ([], [], 0, []))
+    def test_fewer_than_three_chapters_no_request(self):
+        for moments in ([], self.moments[:2]):
+            found, usage, calls = self.run_suggest(moments=moments)
+            self.assertEqual((found, usage.requests, calls), ([], 0, []))
 
 
 if __name__ == "__main__":

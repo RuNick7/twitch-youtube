@@ -22,6 +22,7 @@ from .context import App
 from .crypto import Vault
 from .db import adopt_legacy_state, get_streamer, init_db, make_engine
 from .refresher import Refresher
+from .retitle import Applier
 from .shorts import ShortsScout
 from .streamers import watched
 from .tools import update_ytdlp, ytdlp_version
@@ -82,6 +83,7 @@ async def main() -> None:
         app.spawn(Checker(app).run())
         app.spawn(Refresher(app).run())
         app.spawn(Analyst(app).run())  # без ключей нейросетей просто ждёт
+        app.spawn(Applier(app).run())
         # Shorts можно включить отдельному стримеру, поэтому клипы проверяются всегда
         app.spawn(ShortsScout(app).run())
         if settings.watch_interval_sec > 0:

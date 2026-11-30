@@ -13,7 +13,7 @@ from aiogram.filters import BaseFilter, Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy import func, select
 
-from . import analyst, consent, limits, streamers
+from . import analyst, consent, limits, retitle, streamers
 from .config import describe_settings
 from .context import App
 from .db import (
@@ -187,16 +187,22 @@ async def ai_command(message: Message, command: CommandObject, app: App) -> None
         return
     if not analyst.enabled(app.config(streamer)):
         reason = (
-            f"выключены для стримера (/set {escape(streamer.login)} ai_observe да)"
-            if analyst.has_keys(app.settings) and not app.config(streamer).ai_observe
+            f"выключены для стримера (/set {escape(streamer.login)} ai_enabled да)"
+            if analyst.has_keys(app.settings) and not app.config(streamer).ai_enabled
             else "выключены: проверьте ключи в .env и AI_DAILY_LIMIT_USD"
         )
         await message.answer(f"Нейросети {reason}.")
         return
+    changing = retitle.applies(app.config(streamer), streamer)
     await analyst.queue(app, vod_id)
     await message.answer(
-        "🤖 Разберу запись и пришлю предложения по каждому ролику. Ролики на YouTube не изменятся. "
-        "На несколько часов записи уходит 10–20 минут."
+        "🤖 Разберу запись. "
+        + (
+            "Названия роликов этой записи на YouTube заменю, главы добавлю в описания."
+            if changing
+            else "Пришлю предложения по каждому ролику, на YouTube они не изменятся."
+        )
+        + " На несколько часов записи уходит 10–20 минут."
     )
 
 
@@ -722,6 +728,16 @@ async def _streamer_status(app: App, streamer: Streamer, titled: bool) -> list[s
             f"в сутки, публикация через {settings.shorts_publish_delay_min} мин после обработки; "
             f"{shorts_done or 'пока нет'}"
         )
+    if not analyst.enabled(settings):
+        naming = "выключены"
+    elif not settings.ai_apply:
+        naming = "только предложения в Telegram"
+    elif not streamer.youtube_token:
+        naming = "YouTube-канал не подключён"
+    elif not retitle.applies(settings, streamer):
+        naming = "ждут согласия с обновлённой политикой конфиденциальности"
+    else:
+        naming = "названия и главы ставятся на YouTube"
     resume = command_for("/resume", streamer, app.several)
     return [
         *([f"<b>{streamer_tag(streamer)}</b>"] if titled else []),
@@ -732,6 +748,7 @@ async def _streamer_status(app: App, streamer: Streamer, titled: bool) -> list[s
         *([waiting] if waiting else []),
         f"Автопубликация: {publishing}",
         f"Плейлисты: {playlists}",
+        f"Названия от нейросети: {naming}",
         f"Сегменты: {segments or 'пока нет'}",
         f"Shorts: {shorts}",
     ]

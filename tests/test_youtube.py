@@ -1,5 +1,6 @@
 """Загрузка на YouTube, когда токен доступа перестал действовать раньше срока."""
 
+import json
 import unittest
 from unittest import mock
 
@@ -194,3 +195,43 @@ class StaleAccessTokenTest(unittest.IsolatedAsyncioTestCase):
             self.google.log[1:], ["chunk 0-3 308", "chunk 4-7 503", "query 308", "chunk 4-7 308", "chunk 8-9 200"]
         )
         self.sleep.assert_awaited_once_with(2)
+
+
+class SnippetTest(unittest.IsolatedAsyncioTestCase):
+    """Смена названия и описания: videos.update заменяет snippet целиком."""
+
+    async def client(self, items):
+        self.requests, self.status = [], 200
+
+        def google(request):
+            if request.url == yt.TOKEN_URL:
+                return httpx.Response(200, json={"access_token": "AT", "expires_in": 3600})
+            self.requests.append(request)
+            if request.method == "GET":
+                return httpx.Response(200, json={"items": items})
+            return httpx.Response(self.status, json={"error": {"message": "нельзя", "errors": [{"reason": "forbidden"}]}})
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(google))
+        self.addAsyncCleanup(http.aclose)
+        return yt.YouTubeClient("id", "secret", http)
+
+    async def test_read_and_replace_keeps_the_other_fields(self):
+        current = {"title": "Старое", "description": "о", "categoryId": "20", "tags": ["a"], "defaultLanguage": "ru",
+                   "defaultAudioLanguage": "ru", "channelId": "UC", "publishedAt": "2026-01-01T00:00:00Z",
+                   "thumbnails": {}}
+        client = await self.client([{"id": "v1", "snippet": current}])
+        self.assertEqual(await client.snippet("RT", "v1"), current)
+        await client.set_snippet("RT", "v1", current, "Новое", "описание")
+        get, put = self.requests
+        self.assertEqual((get.url.params["part"], get.url.params["id"]), ("snippet", "v1"))
+        self.assertEqual((put.method, put.url.params["part"]), ("PUT", "snippet"))
+        self.assertEqual(json.loads(put.content), {"id": "v1", "snippet": {
+            "title": "Новое", "description": "описание", "categoryId": "20", "tags": ["a"], "defaultLanguage": "ru",
+            "defaultAudioLanguage": "ru"}})
+
+    async def test_missing_video_and_refusal(self):
+        client = await self.client([])
+        self.assertIsNone(await client.snippet("RT", "v1"))
+        self.status = 403
+        with self.assertRaises(yt.YouTubeError):
+            await client.set_snippet("RT", "v1", {"categoryId": "20"}, "Новое", "")

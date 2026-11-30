@@ -12,7 +12,7 @@
     ANTHROPIC_API_KEY=... python -m app.ai analyze <ID записи Twitch>
 
 режет запись на сегменты так же, как бот (по главам Twitch), и для каждого сегмента показывает моменты (игра,
-разговор, чужое видео, перерыв), главы для описания YouTube и название из главных тем; пишет analysis.json. С ключом
+разговор, чужое видео, перерыв), главы для описания YouTube и название; пишет analysis.json. С ключом
 --no-join куски одной категории не склеиваются в один ролик.
 
 Видео не скачивается, ключи нигде не сохраняются.
@@ -181,8 +181,8 @@ async def run_analyze(args: argparse.Namespace) -> int:
                     moments=[asdict(m) for m in found.moments],
                     chapters=[asdict(c) for c in found.chapters],
                     coverage=round(timeline.coverage(found.moments, 0, found.transcribed), 2),
-                    topics=titles.pick_topics(found.topics, (seg.category, name)),
-                    title=titles.compose(found.topics, stream_title, seg.category, name),
+                    headline=titles.pick_parts(found.headline, seg.category, name),
+                    title=titles.compose(found.headline, stream_title, seg.category, name),
                     title_now=segments.build_title(seg.category, stream_title, name),
                 )
         print(label, f"({row['minutes']} мин)")
@@ -197,7 +197,7 @@ async def run_analyze(args: argparse.Namespace) -> int:
         else:
             print("  глав нет: YouTube показывает их, только когда их не меньше трёх")
         print(f"  название сейчас: {row['title_now']}")
-        print(f"  название от Haiku: {row['title']}" + ("" if row["topics"] else "  (тем нет: взято название стрима)") + "\n")
+        print(f"  название от Haiku: {row['title']}" + ("" if row["headline"] else "  (своего не вышло: взято название стрима)") + "\n")
 
     (folder / "analysis.json").write_text(json.dumps({"vod": vod_id, "model": args.model, "effort": args.effort,
                                                       "usage": asdict(usage), "segments": rows}, ensure_ascii=False, indent=2))
