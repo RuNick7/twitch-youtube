@@ -1,6 +1,7 @@
-"""Главы для описания YouTube и главные темы для названия: Haiku собирает их из моментов разметки одним запросом.
+"""Главы для описания YouTube: границы ставит код по моментам разметки, а Haiku даёт главам названия.
 
-Время модель не придумывает: она выбирает номер момента, с которого начинается глава.
+Так заметная тема не может пропасть: каждый момент от минуты — своя глава. Когда модель сама решала, что
+объединять, в названиях оставалась одна тема из нескольких.
 """
 
 from __future__ import annotations
@@ -10,35 +11,30 @@ from dataclasses import dataclass, replace
 from typing import Sequence
 
 from ..segments import clean_line
-from . import claude, transcript
+from . import claude
 from .timeline import Ask, Moment
 from .titles import cut_words, has_profanity
 
 log = logging.getLogger(__name__)
 
-TITLE_MAX_CHARS = 45
-MIN_CHAPTER_SEC = 60  # короче — приклеивается к соседней главе; тема на минуту с лишним остаётся отдельной
-LONG_CHAPTER_SEC = 20 * 60  # если вышла такая длинная глава, запрос повторяется: похоже на неполный ответ
+TITLE_MAX_CHARS = 60  # хватает, чтобы назвать две темы
+MIN_CHAPTER_SEC = 60  # момент от минуты — своя глава; короче — часть соседней
+MAX_CHAPTERS = 50  # больше не помещается в описание: самые короткие объединяются до того, как получат названия
 ATTEMPTS = 2
+MIN_ANSWERED = 0.8  # если названы не все главы и меньше этой доли, запрос повторяется
 MIN_CHAPTERS = 3  # меньше трёх YouTube главами не считает
-MAX_BYTES = 3500  # всё описание ролика — до 5000 байт, часть из них занимают сведения о стриме
+MAX_BYTES = 4200  # всё описание ролика — до 5000 байт, часть из них занимают сведения о стриме
 MAX_TOKENS = 16000
 
-SYSTEM = """Ты готовишь описание и название YouTube-ролика с записью стрима по списку моментов. У каждого момента: номер, когда он начинается в ролике, сколько длится, вид, уверенность разметки и тема. Верни главы для описания (chapters) и главные темы для названия (topics).
+SYSTEM = """Ты даёшь названия главам YouTube-ролика с записью стрима. Границы глав уже определены: у каждой главы есть номер и темы моментов внутри неё с длительностью.
 
-Главы:
-- глава начинается с одного из моментов: укажи его номер; первая глава — с момента 0;
-- новая глава начинается, когда меняется тема разговора: разные темы в одну главу не объединяй; соседние моменты об одном и том же объединяй; обычная глава идёт от 2 до 8 минут;
-- название главы — по-русски, 2–6 слов, не длиннее 45 символов, без точки; пиши суть («Планы на новый сезон», а не «Разговор с чатом»), без слова «стример» и без повтора названия игры в каждой главе;
-- моменты без расшифровки не выделяй в отдельные главы: присоедини к соседним;
-- без мата и оскорблений, без кликбейта; только то, что есть в темах.
-
-Темы для названия:
-- ровно 5 самых долгих или заметных тем всего ролика, самые интересные зрителю первыми: истории, события и споры важнее рутины;
-- каждая тема — 1–2 слова и не длиннее 18 символов, как их ищут зрители («ремонт», «осада замка», «новый телефон»);
-- конкретно: предметы, места, события; общие слова («разговоры», «игра», «чат», «крафт», «квесты») не годятся;
-- редкое название из игры, в котором не уверен (оно могло распознаться с ошибкой), заменяй простым словом («босс», «ведьма»);
-- темы разные, без категории и имени стримера, без мата."""
+Для каждой главы верни её номер (chapter) и название (title):
+- по-русски, до 60 символов, без точки;
+- о главном в этой главе: самые долгие и заметные темы; если внутри две разные темы, назови обе;
+- пиши суть («Планы на новый сезон», а не «Разговор с чатом»), без слов «стример» и «обсуждение» и без повтора названия игры в каждой главе;
+- редкое название из игры, в котором не уверен (оно могло распознаться с ошибкой), заменяй простым словом («босс», «артефакт»);
+- без мата и оскорблений, без кликбейта; только то, что есть в темах;
+- назови все главы, ни одну не пропускай."""
 
 SCHEMA = {
     "type": "object",
@@ -47,14 +43,13 @@ SCHEMA = {
             "type": "array",
             "items": {
                 "type": "object",
-                "properties": {"moment": {"type": "integer"}, "title": {"type": "string"}},
-                "required": ["moment", "title"],
+                "properties": {"chapter": {"type": "integer"}, "title": {"type": "string"}},
+                "required": ["chapter", "title"],
                 "additionalProperties": False,
             },
-        },
-        "topics": {"type": "array", "items": {"type": "string"}},
+        }
     },
-    "required": ["chapters", "topics"],
+    "required": ["chapters"],
     "additionalProperties": False,
 }
 
@@ -88,34 +83,77 @@ def render(chapters: Sequence[VideoChapter]) -> str:
     return "\n".join(f"{clock(chapter.at)} {chapter.title}" for chapter in chapters)
 
 
-def build_user_prompt(category: str, moments: Sequence[Moment], spans: Sequence[tuple[float, float]]) -> str:
-    lines = [
-        f"{number}. с {transcript.fmt_time(video_position(spans, m.start))}, {m.duration / 60:.1f} мин, "
-        f"{m.kind}, {m.confidence}: {m.topic}"
-        for number, m in enumerate(moments)
-    ]
-    length = transcript.fmt_time(sum(end - start for start, end in spans))
-    return f"Категория Twitch: {category}\nДлина ролика: {length}\n\nМоменты:\n" + "\n".join(lines)
+def group(moments: Sequence[Moment], min_sec: float = MIN_CHAPTER_SEC, max_count: int = MAX_CHAPTERS) -> list[list[Moment]]:
+    """Моменты по главам: каждый от min_sec начинает свою главу, короткие входят в предыдущую (в начале — в
+    следующую), а несколько коротких подряд, набравших min_sec, — тоже глава. Сверх max_count самые короткие
+    главы объединяются с более короткими соседними."""
+    groups: list[list[Moment]] = []
+    short: list[Moment] = []
+    for moment in moments:
+        if moment.duration < min_sec:
+            short.append(moment)
+            if sum(item.duration for item in short) >= min_sec:
+                groups.append(short)
+                short = []
+            continue
+        if short and groups:
+            groups[-1] += short
+            short = []
+        groups.append([*short, moment])
+        short = []
+    if short:
+        if groups:
+            groups[-1] += short
+        else:
+            groups.append(short)
+    while len(groups) > max_count:
+        sizes = [sum(item.duration for item in members) for members in groups]
+        shortest = min(range(len(groups)), key=sizes.__getitem__)
+        neighbor = min((i for i in (shortest - 1, shortest + 1) if 0 <= i < len(groups)), key=sizes.__getitem__)
+        first, second = sorted((shortest, neighbor))
+        groups[first] = groups[first] + groups.pop(second)
+    return groups
 
 
-def parse_chapters(data: dict, moments: Sequence[Moment], spans: Sequence[tuple[float, float]]) -> list[VideoChapter]:
-    """Главы из ответа модели по порядку; первая всегда с начала ролика. Мусор и мат отбрасываются."""
-    picked: dict[int, str] = {}
+def build_user_prompt(category: str, groups: Sequence[Sequence[Moment]]) -> str:
+    lines = []
+    for number, members in enumerate(groups):
+        lines.append(f"Глава {number}:")
+        lines += [f"  - {moment.duration / 60:.1f} мин, {moment.kind}: {moment.topic}" for moment in members]
+    return f"Категория Twitch: {category}\n\n" + "\n".join(lines)
+
+
+def _clean_title(text: object) -> str:
+    title = clean_line(str(text or "")).strip(" .,;:-—")
+    return "" if has_profanity(title) else cut_words(title, TITLE_MAX_CHARS)
+
+
+def parse_titles(data: dict, count: int) -> dict[int, str]:
+    """Названия глав из ответа модели по их номерам; мусор, повторы и мат отбрасываются."""
+    titles: dict[int, str] = {}
     for item in data.get("chapters") or []:
         if not isinstance(item, dict):
             continue
-        number = item.get("moment")
-        if type(number) is not int or not 0 <= number < len(moments):
-            continue
-        title = clean_line(str(item.get("title") or "")).strip(" .,;:-—")
-        if title and not has_profanity(title):
-            picked.setdefault(number, cut_words(title, TITLE_MAX_CHARS))
+        number = item.get("chapter")
+        title = _clean_title(item.get("title"))
+        if type(number) is int and 0 <= number < count and title:
+            titles.setdefault(number, title)
+    return titles
+
+
+def assemble(
+    groups: Sequence[Sequence[Moment]], titles: dict[int, str], spans: Sequence[tuple[float, float]]
+) -> list[VideoChapter]:
+    """Главы с временем: первая с начала ролика. Без названия от модели берётся тема самого долгого момента,
+    а подряд идущие главы с одинаковым названием сливаются."""
     result: list[VideoChapter] = []
-    for number in sorted(picked):
-        source = moments[number].start if result else spans[0][0]
+    for number, members in enumerate(groups):
+        title = titles.get(number) or _clean_title(max(members, key=lambda m: m.duration).topic) or "Продолжение стрима"
+        source = members[0].start if result else spans[0][0]
         at = video_position(spans, source) if result else 0.0
-        if not result or at > result[-1].at:
-            result.append(VideoChapter(at, source, picked[number]))
+        if result and (at <= result[-1].at or title.casefold() == result[-1].title.casefold()):
+            continue
+        result.append(VideoChapter(at, source, title))
     return result
 
 
@@ -129,48 +167,50 @@ def fit(
 ) -> list[VideoChapter]:
     """Убирает слишком короткие главы и укладывает список в max_bytes.
 
-    Самая короткая глава присоединяется к более короткой из соседних и получает её название (соседняя длиннее).
-    Пустой список — глав меньше трёх, показывать их незачем.
+    Самая короткая глава присоединяется к более короткой из соседних. Названия объединяются, чтобы тема не пропала,
+    а если вместе не помещаются — остаётся название соседней (она длиннее). Пустой список — глав меньше трёх,
+    показывать их незачем.
     """
     result = list(chapters)
+    joined = True  # пока список укладывается по длине, темы из названий не выбрасываются
     while len(result) > 1:
         sizes = lengths(result, duration)
         shortest = min(range(len(result)), key=sizes.__getitem__)
-        if sizes[shortest] >= min_sec and len(render(result).encode()) <= max_bytes:
+        too_big = len(render(result).encode()) > max_bytes
+        if sizes[shortest] >= min_sec and not too_big:
             break
+        joined = joined and not too_big
         neighbor = min((i for i in (shortest - 1, shortest + 1) if 0 <= i < len(result)), key=sizes.__getitem__)
         first, second = sorted((shortest, neighbor))
-        result[first] = replace(result[first], title=result[neighbor].title)
+        both = f"{result[first].title} · {result[second].title}"
+        title = both if joined and len(both) <= TITLE_MAX_CHARS else result[neighbor].title
+        result[first] = replace(result[first], title=title)
         del result[second]
     return result if len(result) >= MIN_CHAPTERS else []
 
 
 async def suggest(
     ask: Ask, *, category: str, moments: Sequence[Moment], spans: Sequence[tuple[float, float]], effort: str = "low"
-) -> tuple[list[VideoChapter], list, claude.Usage]:
-    """Главы ролика, склеенного из отрезков spans записи, темы для его названия (как их вернула модель) и расход."""
+) -> tuple[list[VideoChapter], claude.Usage]:
+    """Главы ролика, склеенного из отрезков spans записи, и расход."""
     usage = claude.Usage()
-    if not moments:
-        return [], [], usage
-    duration = sum(end - start for start, end in spans)
-    best: list[VideoChapter] = []
-    topics: list = []
-    best_longest = float("inf")
+    groups = group(moments)
+    if len(groups) < MIN_CHAPTERS:
+        return [], usage
+    titles: dict[int, str] = {}
     for attempt in range(1, ATTEMPTS + 1):
         data, used = await ask(
             system=SYSTEM,
-            user=build_user_prompt(category, moments, spans),
+            user=build_user_prompt(category, groups),
             schema=SCHEMA,
             effort=effort,
             max_tokens=MAX_TOKENS,
         )
         usage.add(used)
-        found = parse_chapters(data, moments, spans)
-        longest = max(lengths(found, duration), default=float("inf"))
-        if attempt == 1 or longest < best_longest:
-            best, best_longest, topics = found, longest, list(data.get("topics") or [])
-        # Меньше MIN_CHAPTERS моментов — глав всё равно не будет, и повторять запрос незачем
-        if best_longest <= LONG_CHAPTER_SEC or len(moments) < MIN_CHAPTERS:
+        found = parse_titles(data, len(groups))
+        titles = {**found, **titles}  # повтор заполняет только пропущенное
+        if len(titles) >= MIN_ANSWERED * len(groups):
             break
-        log.warning("Главы: самая длинная %.0f мин (попытка %d из %d)", longest / 60, attempt, ATTEMPTS)
-    return fit(best, duration), topics, usage
+        log.warning("Главы: названы %d из %d (попытка %d из %d)", len(found), len(groups), attempt, ATTEMPTS)
+    duration = sum(end - start for start, end in spans)
+    return fit(assemble(groups, titles, spans), duration), usage

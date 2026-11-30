@@ -1,6 +1,7 @@
-"""Нейросети в работе бота, режим наблюдения: после нарезки стрима предложить названия и главы роликов.
+"""Нейросети в работе бота: после нарезки стрима придумать названия и главы роликов.
 
-Ролики не меняются: бот присылает предложения в Telegram ответом на сообщение о сегменте. Звук записи берётся
+На YouTube их ставит retitle.py; если ставить нельзя (ai_apply выключен или владелец канала не принял политику),
+бот только присылает предложения в Telegram ответом на сообщение о сегменте. Звук записи берётся
 из Twitch, расшифровывается (OpenRouter или Groq) и разбирается Claude Haiku (app/ai). Расход за сутки ограничен
 AI_DAILY_LIMIT_USD: когда лимит выбран, разбор ждёт следующего дня и продолжает с места остановки.
 """
@@ -17,13 +18,14 @@ from pathlib import Path
 
 from sqlalchemy import delete, func, select, update
 
+from . import retitle
 from .ai import audio, chapters, claude, pipeline, timeline, titles, transcript
 from .ai.recognizer import Recognizer
 from .config import Settings
+from .consent import AI_SINCE, accepted_version
 from .context import App
 from .db import KV, AiResult, AiSpend, AiTask, Segment, Status, Streamer, Vod, get_spans, utcnow
-from .segments import fmt_hms
-from .ui import streamer_prefix, twitch_link
+from .ui import command_for, streamer_prefix
 
 log = logging.getLogger(__name__)
 
@@ -49,7 +51,7 @@ def has_keys(settings: Settings) -> bool:
 
 
 def enabled(settings: Settings) -> bool:
-    return settings.ai_observe and settings.ai_daily_limit_usd > 0 and has_keys(settings)
+    return settings.ai_enabled and settings.ai_daily_limit_usd > 0 and has_keys(settings)
 
 
 def today(app: App) -> str:
@@ -82,8 +84,9 @@ async def status_text(app: App) -> str:
     async with app.sessions() as session:
         waiting = await session.scalar(select(func.count()).select_from(AiTask).where(AiTask.status == PENDING))
     queue_text = f", записей в очереди {waiting}" if waiting else ""
+    mode = "ставят названия и главы на YouTube" if settings.ai_apply else "только предлагают названия и главы"
     return (
-        f"Нейросети: наблюдение (ролики не меняются), сегодня ${await spent_today(app):.2f} "
+        f"Нейросети: {mode}, сегодня ${await spent_today(app):.2f} "
         f"из ${settings.ai_daily_limit_usd:.2f}{queue_text}"
     )
 
@@ -103,32 +106,20 @@ async def queue(app: App, vod_id: str) -> None:
 
 
 def render_report(
-    seg: Segment,
-    title: str | None,
-    has_topics: bool,
-    chapter_lines: list[str],
-    videos: list[tuple[float, float]],
-    prefix: str = "",
+    seg: Segment, title: str | None, from_model: bool, chapter_lines: list[str], prefix: str = "", note: str = ""
 ) -> str:
-    """Сообщение с предложением для одного ролика."""
-    head = [f"🤖 {prefix}<b>Предложение нейросети</b> · ролик не меняется"]
+    """Сообщение с предложением для одного ролика, который бот сам не меняет; note — почему и что сделать."""
+    head = [f"🤖 {prefix}<b>Предложение нейросети</b> · ролик не меняется", *([note] if note else [])]
     if title is None:
         return "\n".join([*head, "Речи в ролике не нашлось: предложить нечего."])
-    head.append(f"Название: {escape(title)}" + ("" if has_topics else " (тем не нашлось, взято название стрима)"))
+    head.append(f"Название: {escape(title)}" + ("" if from_model else " (своего не вышло, взято название стрима)"))
     head.append(f"Сейчас: {escape(seg.title)}")
-    tail = []
-    if videos:
-        tail += ["", "⚠️ Похоже, здесь смотрят чужое видео:"]
-        tail += [
-            f'• <a href="{twitch_link(seg.vod_id, int(start))}">{fmt_hms(start)}–{fmt_hms(end)} записи</a>'
-            for start, end in videos[:10]
-        ]
     if not chapter_lines:
-        return "\n".join([*head, "", "Глав нет: YouTube показывает их, только когда их не меньше трёх.", *tail])
+        return "\n".join([*head, "", "Глав нет: YouTube показывает их, только когда их не меньше трёх."])
     lines = [escape(line) for line in chapter_lines]
     while True:
         shown = lines if len(lines) == len(chapter_lines) else [*lines, "…"]
-        text = "\n".join([*head, "", "Главы для описания:", *shown, *tail])
+        text = "\n".join([*head, "", "Главы для описания:", *shown])
         if len(text) <= MESSAGE_MAX_CHARS or not lines:
             return text
         lines.pop()
@@ -266,7 +257,7 @@ class Analyst:
                     await self._ensure_budget(TEXT_USD_MIN + hours * TEXT_USD_PER_HOUR)
                     context = timeline.Context(streamer.public_name, seg.stream_title or vod.title, categories)
                     found, _ = await pipeline.analyze_segment(
-                        ask, context, phrases, category=seg.category, spans=spans, effort=EFFORT
+                        ask, context, phrases, category=seg.category, spans=spans, part=seg.part, effort=EFFORT
                     )
                 await self._report(seg.id, vod, streamer, found)
         finally:
@@ -313,29 +304,42 @@ class Analyst:
         return phrases
 
     async def _report(self, segment_id: int, vod: Vod, streamer: Streamer, found: pipeline.Analysis | None) -> None:
+        """Сохраняет предложение. Если бот ставит названия сам, сообщение пришлёт retitle после постановки."""
         async with self.app.sessions() as session:
-            seg = await session.get(Segment, segment_id)  # свежий: номер сообщения мог появиться только что
-        title, chapter_lines, videos, has_topics = None, [], [], False
+            # свежие: номер сообщения и согласие с политикой могли появиться только что
+            seg = await session.get(Segment, segment_id)
+            streamer = await session.get(Streamer, streamer.id)
+        title, rows, from_model = None, [], False
         if found is not None:
             name = streamer.public_name
-            has_topics = bool(titles.pick_topics(found.topics, (seg.category, name)))
-            title = titles.compose(found.topics, seg.stream_title or vod.title, seg.category, name, seg.part)
-            chapter_lines = [f"{chapters.clock(c.at)} {c.title}" for c in found.chapters]
-            videos = pipeline.videos(found.moments)
-        await self.app.notify(
-            render_report(seg, title, has_topics, chapter_lines, videos, streamer_prefix(streamer, self.app.several)),
-            reply_to=seg.tg_message_id,
-            silent=True,
-        )
+            from_model = bool(titles.pick_parts(found.headline, seg.category, name))
+            title = titles.compose(found.headline, seg.stream_title or vod.title, seg.category, name, seg.part)
+            rows = [[round(c.at), c.title] for c in found.chapters]
+        settings = self.app.config(streamer)
+        automatic = retitle.applies(settings, streamer)
         async with self.app.sessions() as session, session.begin():
             session.add(
                 AiResult(
                     segment_id=segment_id,
                     title=title,
-                    chapters="\n".join(chapter_lines) or None,
-                    videos=json.dumps(videos) if videos else None,
+                    from_model=from_model,
+                    chapters=json.dumps(rows, ensure_ascii=False) if rows else None,
                 )
             )
+        self.app.apply_wake.set()
+        if automatic and (from_model or rows):
+            return
+        note = (
+            f"Чтобы бот ставил их сам, примите обновлённую политику: {command_for('/youtube', streamer, self.app.several)}"
+            if settings.ai_apply and accepted_version(streamer) < AI_SINCE
+            else ""
+        )
+        lines = [f"{chapters.clock(at)} {text}" for at, text in rows]
+        await self.app.notify(
+            render_report(seg, title, from_model, lines, streamer_prefix(streamer, self.app.several), note),
+            reply_to=seg.tg_message_id,
+            silent=True,
+        )
 
     async def _vod_cost(self, vod_id: str) -> float:
         async with self.app.sessions() as session:

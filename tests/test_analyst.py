@@ -49,6 +49,7 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
         self.heard: list[tuple[int, float]] = []  # какие куски распознавались: (начало отрезка, начало куска)
         self.extracted: list[tuple[int, int]] = []
         self.asked: list[str] = []
+        self.prompts: list[str] = []
         self.speech_cost = 0.002
         self.speech_error = None
         self.silent = False
@@ -78,15 +79,17 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
 
         async def ask_json(client, *, system, user, schema, model, max_tokens, effort):
             self.asked.append(effort)
+            self.prompts.append(user)
             if "moments" in schema["properties"]:
                 start, end = re.search(r"Участок для разметки: (\S+)–(\S+)", user).groups()
                 rows = [(start, "0:10:00", "talk", "приветствие"), ("0:10:00", "0:20:00", "video", "смотрят ролик"),
                         ("0:20:00", "0:40:00", "game", "осада замка"), ("0:40:00", end, "talk", "прощание")]
                 data = {"moments": [{"start": a, "end": b, "kind": k, "topic": t, "confidence": "high"} for a, b, k, t in rows]}
+            elif "chapters" in schema["properties"]:
+                data = {"chapters": [{"chapter": 0, "title": "Приветствие"}, {"chapter": 1, "title": "Чужой ролик"},
+                                     {"chapter": 2, "title": "Осада замка"}, {"chapter": 3, "title": "Прощание"}]}
             else:
-                data = {"chapters": [{"moment": 0, "title": "Приветствие"}, {"moment": 1, "title": "Чужой ролик"},
-                                     {"moment": 2, "title": "Осада замка"}, {"moment": 3, "title": "Прощание"}],
-                        "topics": ["осада замка", "новый ПК"]}
+                data = {"parts": ["замок пал за одну минуту!"]}
             return data, claude.Usage(1, 100, 10, 0.001)
 
         for target, name, value in (
@@ -133,8 +136,8 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_task_appears_only_when_neural_networks_are_on(self):
         for settings, overrides in (({"anthropic_api_key": ""}, None), ({"openrouter_api_key": ""}, None),
-                                    ({"ai_daily_limit_usd": 0}, None), ({"ai_observe": False}, None),
-                                    ({}, {"ai_observe": False})):
+                                    ({"ai_daily_limit_usd": 0}, None), ({"ai_enabled": False}, None),
+                                    ({}, {"ai_enabled": False})):
             async with self.engine.begin() as conn:
                 for table in ("ai_tasks", "segments", "vods", "streamers"):
                     await conn.exec_driver_sql(f"DELETE FROM {table}")
@@ -161,20 +164,20 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
         report, summary = app.sent
         self.assertEqual((report.reply_to, report.silent, summary.silent), (before[0][2], True, True))
         self.assertIn("ролик не меняется", report.text)
-        self.assertIn("Название: Осада замка, новый ПК | Dota 2 #1 | Стример", report.text)
+        self.assertIn("Название: Замок пал за одну минуту! | Dota 2 #1 | Стример", report.text)
         self.assertIn(f"Сейчас: {before[0][0]}", report.text)
         self.assertIn("00:00 Приветствие\n10:00 Чужой ролик\n20:00 Осада замка\n40:00 Прощание", report.text)
-        self.assertIn('videos/1?t=0h10m0s">10:00–20:00 записи</a>', report.text)
-        self.assertIn("роликов 1. Расход на запись $0.01", summary.text)  # 6 кусков по $0.002 и два запроса
+        self.assertNotIn("чужое видео", report.text)  # поиск чужих видео убран: он ошибался
+        self.assertIn("роликов 1. Расход на запись $0.01", summary.text)  # 6 кусков по $0.002 и три запроса
         self.assertEqual([(s.title, s.status) for s in await self.rows(Segment)], [row[:2] for row in before])
         # пропущенный разговор с фильмом не расшифровывался и не оплачивался
         self.assertEqual(self.extracted, [(0, HOUR)])
         self.assertEqual(len(self.heard), 6)
-        self.assertEqual(self.asked, ["low", "low"])
+        self.assertEqual(self.asked, ["low", "low", "medium"])  # разметка, главы и название
         [result] = await self.rows(AiResult)
-        self.assertEqual((result.title, result.videos), ("Осада замка, новый ПК | Dota 2 #1 | Стример", "[[600.0, 1200.0]]"))
+        self.assertEqual(result.title, "Замок пал за одну минуту! | Dota 2 #1 | Стример")
         spent = await self.rows(AiSpend)
-        self.assertAlmostEqual(sum(row.usd for row in spent), 6 * 0.002 + 2 * 0.001)
+        self.assertAlmostEqual(sum(row.usd for row in spent), 6 * 0.002 + 3 * 0.001)
         self.assertEqual({row.kind for row in spent}, {"speech", "text"})
         self.assertEqual((await self.task()).status, analyst.DONE)
         self.assertFalse((self.data / "ai" / "1").exists())
@@ -185,6 +188,13 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
         await self.ingest(app, chapters=[("Minecraft", 0, HOUR)], title="Стрим")
         await analyst.Analyst(app).tick()
         self.assertIn("| Minecraft | Стример", app.sent[0].text)
+
+    async def test_title_request_knows_the_room_left_after_the_part_number(self):
+        app = self.make_app()
+        await self.ingest(app, chapters=[("The Witcher 3: Wild Hunt", 0, HOUR)], title="Стрим")
+        await analyst.Analyst(app).tick()
+        # 100 минус «The Witcher 3: Wild Hunt #1 | Стример» и разделитель
+        self.assertIn("не длиннее 60 символов", self.prompts[-1])
 
     async def test_video_without_speech(self):
         self.silent = True
@@ -279,7 +289,7 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
             await ai_command(SimpleNamespace(answer=answer), SimpleNamespace(args=args), target)
             return answers[-1]
 
-        self.assertIn("Нейросети: наблюдение (ролики не меняются), сегодня $0.01 из $0.50", await command(None))
+        self.assertIn("Нейросети: ставят названия и главы на YouTube, сегодня $0.01 из $0.50", await command(None))
         self.assertIn("Сначала: /process", await command("https://www.twitch.tv/videos/999"))
         self.assertIn("Пришлите ссылку", await command("что-то"))
         self.assertIn("проверьте ключи", await command("https://www.twitch.tv/videos/1", self.make_app(anthropic_api_key="")))
@@ -295,7 +305,7 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
         app = self.make_app()
         await self.ingest(app)
         async with self.sessions() as session, session.begin():
-            (await session.scalar(select(Streamer))).overrides = json.dumps({"ai_observe": False})
+            (await session.scalar(select(Streamer))).overrides = json.dumps({"ai_enabled": False})
         await analyst.Analyst(app).tick()
         self.assertEqual(((await self.task()).status, app.sent, self.heard), (analyst.DONE, [], []))
 
@@ -308,7 +318,7 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
 
     def test_defaults(self):
         settings = Settings(_env_file=None, telegram_bot_token="t", twitch_channel="s", secret_key="k")
-        self.assertEqual((settings.ai_observe, settings.ai_daily_limit_usd), (True, 0.5))
+        self.assertEqual((settings.ai_enabled, settings.ai_apply, settings.ai_daily_limit_usd), (True, True, 0.5))
         self.assertFalse(analyst.enabled(settings))
 
     def test_tomorrow_starts_in_the_owner_time_zone(self):
@@ -320,13 +330,12 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
     def test_long_report_fits_into_a_telegram_message(self):
         segment = Segment(vod_id="1", title="Старое <название>")
         lines = [f"{i:02d}:00 Длинное название главы про баланс игры и серверы" for i in range(200)]
-        text = analyst.render_report(segment, "Новое <название>", False, lines, [(0, 120)])
+        text = analyst.render_report(segment, "Новое <название>", False, lines)
         self.assertLessEqual(len(text), analyst.MESSAGE_MAX_CHARS)
         self.assertIn("…", text)
         self.assertIn("Новое &lt;название&gt;", text)
         self.assertIn("Старое &lt;название&gt;", text)
-        self.assertIn("тем не нашлось", text)
-        self.assertIn("чужое видео", text)  # предупреждение не обрезается вместе с главами
+        self.assertIn("взято название стрима", text)
 
 
 if __name__ == "__main__":

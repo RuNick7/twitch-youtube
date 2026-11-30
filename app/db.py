@@ -185,9 +185,14 @@ class AiResult(Base):
 
     segment_id: Mapped[int] = mapped_column(ForeignKey("segments.id"), primary_key=True)
     title: Mapped[str | None] = mapped_column(String(256))  # None — в ролике не нашлось речи
-    chapters: Mapped[str | None] = mapped_column(Text)  # строки для описания ролика
-    videos: Mapped[str | None] = mapped_column(Text)  # JSON [[start, end], …] — чужие видео, секунды записи
+    from_model: Mapped[bool | None]  # False — своего названия не вышло, в title название стрима: его не ставим
+    chapters: Mapped[str | None] = mapped_column(Text)  # JSON [[секунда ролика, название], …]
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    # Постановка на ролик YouTube (retitle.py)
+    applied_at: Mapped[datetime | None]
+    attempts: Mapped[int | None]
+    retry_at: Mapped[datetime | None]
+    error: Mapped[str | None] = mapped_column(Text)
 
 
 class AiSpend(Base):

@@ -76,10 +76,12 @@ class Settings(BaseSettings):
     # Как часто во время стрима запрашивать его название: смена названия — граница сегмента
     title_poll_sec: int = 60
 
-    # Нейросети в боте, режим наблюдения: после нарезки стрима бот присылает в Telegram предложенные названия и
-    # главы, а ролики не меняет. Работает, когда заданы ключ Anthropic и ключ распознавания (OpenRouter или Groq).
+    # Нейросети: после нарезки стрима бот придумывает названия и главы роликов по расшифровке речи. Работает,
+    # когда заданы ключ Anthropic и ключ распознавания (OpenRouter или Groq). С ai_apply бот сам ставит их на
+    # YouTube (после согласия владельца канала с политикой), без него только присылает в Telegram.
     # Оценку расходов сверяем с ai_daily_limit_usd, остальное разбирается на следующий день
-    ai_observe: bool = True
+    ai_enabled: bool = True
+    ai_apply: bool = True
     ai_daily_limit_usd: float = 0.5
     openrouter_api_key: str = ""
     groq_api_key: str = ""
@@ -155,7 +157,8 @@ STREAMER_FIELDS = (
     "skip_title_categories",
     "skip_categories",
     "warn_categories",
-    "ai_observe",
+    "ai_enabled",
+    "ai_apply",
 )
 _ADAPTERS = {name: TypeAdapter(Settings.model_fields[name].annotation) for name in STREAMER_FIELDS}
 
