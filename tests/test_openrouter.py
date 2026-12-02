@@ -78,6 +78,13 @@ class OpenRouterTest(Case):
         self.assertIn("$0.50", str(caught.exception))
         self.assertNotIn("sk-or-secret", str(caught.exception))
 
+    def test_busy_balance_is_waited_for_not_treated_as_empty(self):
+        busy = httpx.Response(402, json={"error": {"message": "wait", "metadata": {"reason": "in_flight_budget_exhausted"}}},
+                              headers={"retry-after": "7"})
+        answers = [busy, httpx.Response(200, json=OK)]
+        self.assertEqual(self.transcribe(lambda request: answers.pop(0)), OK)
+        self.assertEqual(self.sleep.await_args_list[0].args[0], 7.0)
+
     def test_server_error_is_retried_and_rejected_file_is_not(self):
         answers = [httpx.Response(502, text="bad gateway"), httpx.Response(200, json=OK)]
         self.assertEqual(self.transcribe(lambda request: answers.pop(0)), OK)

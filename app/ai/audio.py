@@ -104,18 +104,24 @@ async def extract_chunks(
     if not chunks:
         raise ToolError("в записи нет звука")
     if len(chunks) > 1:
-        # При нарезке одним FLAC-кодировщиком ffmpeg записывает число сэмплов
-        # и контрольную сумму всего отрезка в заголовок последнего файла.
-        last = chunks[-1].path
-        repaired = last.with_suffix(".standalone.flac")
-        try:
-            code, _, err = await run(
-                ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-xerror",
-                "-i", str(last), "-c:a", "flac", str(repaired), timeout=EXTRACT_TIMEOUT_SEC,
-            )
-            if code != 0:
-                raise ToolError(f"ffmpeg не смог пересобрать {last.name}: {err.strip()[-300:] or code}")
-            repaired.replace(last)
-        finally:
-            repaired.unlink(missing_ok=True)
+        # Муксер segment режет работу одного FLAC-кодировщика: у всех кусков, кроме последнего, в заголовке нет числа
+        # сэмплов, а в последний записаны число и контрольная сумма всего отрезка. OpenRouter первые расшифровывает
+        # бессвязно, последний отклоняет, поэтому каждый кусок пересобирается в самостоятельный файл.
+        for chunk in chunks:
+            await rebuild(ffmpeg, chunk.path)
     return chunks
+
+
+async def rebuild(ffmpeg: str, path: Path) -> None:
+    """Перекодирует кусок FLAC на месте: с правильным заголовком и счётом блоков с нуля."""
+    standalone = path.with_suffix(".standalone.flac")
+    try:
+        code, _, err = await run(
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-xerror",
+            "-i", str(path), "-c:a", "flac", str(standalone), timeout=EXTRACT_TIMEOUT_SEC,
+        )
+        if code != 0:
+            raise ToolError(f"ffmpeg не смог пересобрать {path.name}: {err.strip()[-300:] or code}")
+        standalone.replace(path)
+    finally:
+        standalone.unlink(missing_ok=True)

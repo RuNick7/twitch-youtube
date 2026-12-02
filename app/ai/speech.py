@@ -20,6 +20,11 @@ ACCOUNT_STATUSES = (401, 402, 403)  # ключ или баланс: следую
 REJECTED_STATUSES = (400, 404, 413, 422)  # повторять тот же запрос бесполезно
 
 
+def _busy(resp: httpx.Response) -> bool:
+    """Ждать, а не бросать: лимит запросов или 402 OpenRouter «заняты другими запросами» (это не пустой баланс)."""
+    return resp.status_code == 429 or (resp.status_code == 402 and "in_flight" in resp.text)
+
+
 class TranscribeError(RuntimeError):
     def __init__(self, message: str, *, account: bool = False):
         super().__init__(message)
@@ -66,11 +71,11 @@ async def post(
                 except ValueError as exc:
                     raise TranscribeError(f"{service} вернул не JSON") from exc
             problem = _problem(resp)
-            if resp.status_code in ACCOUNT_STATUSES:
+            if resp.status_code in ACCOUNT_STATUSES and not _busy(resp):
                 raise TranscribeError(f"{service} не принял ключ или на балансе нет денег ({problem})", account=True)
             if resp.status_code in REJECTED_STATUSES:
                 raise TranscribeError(f"{service} отклонил файл {filename}: {problem}")
-            if resp.status_code == 429:
+            if _busy(resp):
                 wait = _retry_after(resp)
                 if waited + wait > limit_wait:
                     break

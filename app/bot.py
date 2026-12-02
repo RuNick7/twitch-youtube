@@ -172,7 +172,18 @@ async def ai_command(message: Message, command: CommandObject, app: App) -> None
     if not (command.args or "").strip():
         await message.answer(
             f"{await analyst.status_text(app)}\n"
-            "Разобрать обработанную запись: /ai https://www.twitch.tv/videos/…"
+            "Разобрать обработанную запись: /ai https://www.twitch.tv/videos/…\n"
+            "Разобрать заново все разобранные раньше: /ai все"
+        )
+        return
+    if command.args.strip().lower() in ("все", "all"):
+        count, hours = await analyst.queue_all(app)
+        await message.answer(
+            f"🤖 Поставил на повторный разбор записей: {count} (роликов на {hours:.0f} ч, расшифровка и тексты — около "
+            f"${hours * 0.02:.2f}, превью отдельно). Идут по очереди в пределах дневного лимита "
+            f"${app.settings.ai_daily_limit_usd:.2f}. Что Twitch уже удалил, разобрать не получится — об этом напишу."
+            if count
+            else "Разобранных раньше записей нет."
         )
         return
     vod_id = parse_vod_id(command.args)

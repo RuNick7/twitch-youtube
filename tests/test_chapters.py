@@ -1,7 +1,7 @@
 import asyncio
 import unittest
 
-from app.ai import chapters, claude
+from app.ai import chapters, claude, pipeline
 from app.ai.chapters import VideoChapter
 from app.ai.timeline import Moment
 
@@ -18,6 +18,20 @@ def answer(*pairs):
 
 def chapter(at, title, source=None):
     return VideoChapter(at, at if source is None else source, title)
+
+
+class ReadableTest(unittest.TestCase):
+    def test_unreadable_chapters_are_dropped_and_the_first_starts_the_video(self):
+        found = [chapter(0, "Неразборчивая речь"), chapter(120, "Жук в бассейне"), chapter(300, "Бессвязные повторы"),
+                 chapter(500, "Аэропорт")]
+        self.assertEqual([(c.at, c.source, c.title) for c in pipeline.readable(found)],
+                         [(0, 120, "Жук в бассейне"), (500, 500, "Аэропорт")])
+        self.assertEqual(pipeline.readable([chapter(0, "Неразборчивая речь")]), [])
+
+    def test_share_of_unreadable_moments(self):
+        moments = [moment(0, 300, "неразборчивая речь"), moment(300, 1000, "строят замок")]
+        self.assertAlmostEqual(pipeline.unclear_share(moments), 0.3)
+        self.assertEqual(pipeline.unclear_share([]), 0.0)
 
 
 class PositionTest(unittest.TestCase):

@@ -2,7 +2,8 @@ import asyncio
 import unittest
 
 from app.ai import claude, titles
-from app.ai.timeline import Moment
+from app.ai.timeline import Moment, is_unclear
+from app.ai.transcript import Phrase
 
 
 class ProfanityTest(unittest.TestCase):
@@ -24,28 +25,18 @@ class KindTest(unittest.TestCase):
 
 
 class PickPartsTest(unittest.TestCase):
-    def test_talk_keeps_up_to_three_clean_topics(self):
-        raw = [" Почему сорвался отпуск. ", "ссора, соседи и ремонт", "ссора соседи и ремонт", "Новый  кот", "лишняя тема"]
-        self.assertEqual(titles.pick_parts(raw, "Just Chatting"),
-                         ["Почему сорвался отпуск", "ссора соседи и ремонт", "Новый кот"])
+    def test_one_headline_cleaned_and_capitalized(self):
+        raw = [" почему сорвался отпуск: ссора, соседи и ремонт. ", "вторая"]
+        self.assertEqual(titles.pick_parts(raw, "Just Chatting"), ["Почему сорвался отпуск: ссора, соседи и ремонт"])
+        self.assertEqual(titles.pick_parts(["Босс | разнёс отряд!"], "Minecraft"), ["Босс разнёс отряд!"])
 
-    def test_talk_drops_long_profane_empty_and_the_category(self):
-        raw = ["", None, 7, "Just Chatting", "заквиель", "а" * 46, "Блять, опять лаги", "годная тема"]
-        self.assertEqual(titles.pick_parts(raw, "Just Chatting", "Заквиель"), ["годная тема"])
+    def test_streamer_at_the_start_is_removed(self):
+        self.assertEqual(titles.pick_parts(["Стример решил всё бросить"], "Just Chatting"), ["Решил всё бросить"])
+
+    def test_unusable_headlines_are_skipped(self):
+        raw = ["", None, 7, "Just Chatting", "заквиель", "Блять, опять лаги", "Неразборчивая речь", "Замок пал"]
+        self.assertEqual(titles.pick_parts(raw, "Just Chatting", "Заквиель"), ["Замок пал"])
         self.assertEqual(titles.pick_parts(None, "Just Chatting"), [])
-
-    def test_topics_sent_as_one_line_are_split(self):
-        raw = ["Взлом умных колонок, реклама в Android, захват территорий на карте"]
-        self.assertEqual(titles.pick_parts(raw, "Just Chatting"),
-                         ["Взлом умных колонок", "реклама в Android", "захват территорий на карте"])
-        self.assertEqual(titles.pick_parts(raw, "Minecraft"), raw)
-
-    def test_game_takes_one_headline_and_keeps_its_punctuation(self):
-        raw = ["Босс | разнёс отряд, пока мы смеялись!", "вторая"]
-        self.assertEqual(titles.pick_parts(raw, "Minecraft"), ["Босс разнёс отряд, пока мы смеялись!"])
-        self.assertEqual(titles.pick_parts(["Ну и пиздец", "Урожай сгорел?"], "Minecraft"), ["Урожай сгорел?"])
-        long = "Очень " * 20
-        self.assertEqual(titles.pick_parts([long], "Minecraft"), [long.strip()])  # обрежется в названии
 
     def test_separators_and_brackets_cannot_break_the_title(self):
         [part] = titles.pick_parts(["Бой | <b>босс</b>"], "Minecraft")
@@ -54,30 +45,27 @@ class PickPartsTest(unittest.TestCase):
 
 
 class ComposeTest(unittest.TestCase):
-    def test_talk_topics_are_joined_with_commas(self):
-        self.assertEqual(
-            titles.compose(["почему сорвался отпуск", "ссора с соседями"], "Стрим", "Just Chatting", "Заквиель"),
-            "Почему сорвался отпуск, ссора с соседями | Just Chatting | Заквиель")
-
-    def test_talk_topic_that_does_not_fit_is_skipped_whole(self):
-        raw = ["почему сорвался долгожданный отпуск", "ссора с соседями из-за ремонта", "кот"]
-        head = titles.compose(raw, "Стрим", "Just Chatting", "Заквиель").split(" | ")[0]
-        self.assertEqual(head, "Почему сорвался долгожданный отпуск, ссора с соседями из-за ремонта")
-        head = titles.compose([raw[0], "ссора с соседями из-за большого ремонта", "кот"], "Стрим", "Just Chatting",
-                              "Заквиель").split(" | ")[0]
-        self.assertEqual(head, "Почему сорвался долгожданный отпуск, кот")
-
-    def test_game_headline_with_part_number(self):
+    def test_headline_with_part_number(self):
         self.assertEqual(titles.compose(["весь урожай сгорел!"], "Стрим", "Dota 2", "Заквиель", 12),
                          "Весь урожай сгорел! | Dota 2 #12 | Заквиель")
 
-    def test_long_game_headline_is_cut_by_words(self):
+    def test_long_headline_is_cut_by_words(self):
         title = titles.compose(["Этот босс разнёс весь наш отряд за считаные секунды и даже не заметил сопротивления"],
-                               "Стрим", "Minecraft", "Заквиель")
+                               "Стрим", "Just Chatting", "Заквиель")
         head = title.split(" | ")[0]
-        self.assertLessEqual(len(head), titles.HEADLINE_MAX_CHARS)
+        self.assertLessEqual(len(title), 100)
         self.assertTrue(head.startswith("Этот босс разнёс весь наш отряд за считаные секунды"))
         self.assertFalse(head.endswith((" и", " ")))
+
+    def test_a_finished_phrase_is_not_cut_while_the_title_fits(self):
+        phrase = "Первый вечер на большой вилле у моря: долгая схватка с жуком в бассейне"
+        self.assertGreater(len(phrase), titles.HEADLINE_MAX_CHARS)
+        self.assertEqual(titles.compose([phrase], "Стрим", "IRL", "T2x2"), f"{phrase} | IRL | T2x2")
+
+    def test_too_long_phrase_keeps_the_whole_first_half(self):
+        phrase = "Слили костюм на большую премию: " + "бросить всё и уехать " * 4
+        self.assertEqual(titles.compose([phrase.strip()], "Стрим", "Just Chatting", "Заквиель"),
+                         "Слили костюм на большую премию | Just Chatting | Заквиель")
 
     def test_long_category_and_part_leave_less_room(self):
         title = titles.compose(["Этот босс разнёс весь наш отряд за секунды"], "Стрим", "К" * 60, "Заквиель", 105)
@@ -105,70 +93,139 @@ class ComposeTest(unittest.TestCase):
         self.assertEqual(titles.cut_words("а" * 80, 60), "а" * 60)  # одно длинное слово режется как есть
 
 
+class ComplaintTest(unittest.TestCase):
+    def test_good_headlines(self):
+        for text in ("Первый вечер в Таиланде: война с жуком в бассейне",
+                     "Слили костюм на премию: бросить всё и уехать?", "Берём банк с заложниками и уходим от погони",
+                     "Что будет, если взорвать банк"):
+            self.assertIsNone(titles.complaint(text, 70, "Заквиель"), text)
+
+    def test_what_gets_asked_again(self):
+        for text in ("", "а" * 71, "Стример решил уехать", "Планы на стрим и донаты", "Заквиель строит дом",
+                     "Обсуждение боссов в игре", "Разговор о машинах", "жуки, вилла, аэропорт", "Ну и пиздец",
+                     "СЛИЛИ КОСТЮМ НА ПРЕМИЮ", "Автор переехал на виллу", "Жук в бассейне: что дальше?",
+                     "Захват банка: чем всё закончится?", "Слили костюм: что же будет?"):
+            self.assertIsNotNone(titles.complaint(text, 70, "Заквиель"), text)
+
+    def test_unreadable_speech_words(self):
+        for text in ("Неразборчивая речь без смысла", "Бессвязные повторы, занятие не определить",
+                     "Невнятный шум", "Расшифровка не распознана"):
+            self.assertTrue(is_unclear(text), text)
+        self.assertFalse(is_unclear("Жук в бассейне и разговор с чатом"))
+
+
+class AnsweredHeadlineTest(unittest.TestCase):
+    def answer(self, arrival="", incident="", scene="", decision="", common=()):
+        data = {"events": [], "arrival": arrival, "incident": incident, "scene": scene, "decision": decision}
+        return titles.answered_headline(data, frozenset(common))
+
+    def test_arrival_leads_and_the_scene_follows(self):
+        self.assertEqual(self.answer("Первый вечер в Таиланде", "Жук упал", "война с жуком в бассейне", "уехать ли домой"),
+                         "Первый вечер в Таиланде: война с жуком в бассейне")
+
+    def test_incident_leads_and_the_choice_follows_as_a_question(self):
+        self.assertEqual(self.answer(incident="Слили костюм", scene="спор в чате", decision="Бросить всё и уехать"),
+                         "Слили костюм: бросить всё и уехать?")
+        self.assertEqual(self.answer(incident="Слили костюм", scene="спор в чате"), "Слили костюм: спор в чате")
+
+    def test_capital_after_the_colon_only_for_names(self):
+        self.assertEqual(self.answer(incident="Сорвали отпуск", scene="Паника в порту", common={"паника"}),
+                         "Сорвали отпуск: паника в порту")
+        self.assertEqual(self.answer(incident="Сорвали отпуск", scene="Таиланд отменяется", common={"паника"}),
+                         "Сорвали отпуск: Таиланд отменяется")
+        self.assertEqual(titles.lowercase_words([Moment(0, 60, "talk", "паника в порту", "high")],
+                                                [Phrase(1, 2, "Летим в Таиланд")]), {"паника", "порту"})
+
+    def test_repeated_ending_is_dropped(self):
+        self.assertEqual(self.answer("Первый вечер на вилле", scene="схватка с жуком в бассейне на вилле"),
+                         "Первый вечер на вилле: схватка с жуком в бассейне")
+
+    def test_one_part_or_nothing(self):
+        self.assertEqual(self.answer(scene="война с жуком"), "Война с жуком")
+        self.assertEqual(self.answer(incident="Слили костюм"), "Слили костюм")
+        self.assertEqual(self.answer(), "")
+        self.assertEqual(titles.answered_headline({"headline": " «Берём банк». "}), "Берём банк")
+
+
 class PromptTest(unittest.TestCase):
-    def test_talk_asks_for_two_or_three_telling_topics(self):
-        self.assertIn("2–3 самые интересные", titles.TALK_SYSTEM)
-        self.assertIn("не одно слово", titles.TALK_SYSTEM)
-        self.assertIn("только то, что действительно было", titles.TALK_SYSTEM)
+    def test_talk_and_game_have_their_own_order_and_shape(self):
+        talk, game = titles.system_prompt("Just Chatting"), titles.system_prompt("Minecraft")
+        for words in ("с самим автором что-то случилось", "необычная или смешная сцена", "встанет двоеточие",
+                      "arrival", "incident", "scene", "decision"):
+            self.assertIn(words, talk)
+        for words in ("самое крупное действие в игре", "в поле headline", "по именам не называй"):
+            self.assertIn(words, game)
+        for text in (talk, game):
+            for words in ("Не события: приветствие", "без слов «стример» и «стрим»", "ничего не выдумывай"):
+                self.assertIn(words, text)
+        self.assertEqual(titles.TALK_SCHEMA["required"], ["events", *titles.TALK_FIELDS])
+        self.assertEqual(titles.GAME_SCHEMA["required"], ["events", "headline"])
 
-    def test_game_asks_for_one_catchy_but_honest_headline(self):
-        self.assertIn("одно главное событие", titles.GAME_SYSTEM)
-        self.assertIn("кликбейт, который не обманывает", titles.GAME_SYSTEM)
-        self.assertIn("Не добавляй ошибок, потерь, побед и исходов, которых там нет", titles.GAME_SYSTEM)
-        self.assertNotIn("урожай", titles.GAME_SYSTEM)  # слова из примеров модель переносит в названия
-        self.assertIn("без капса", titles.GAME_SYSTEM)
-        self.assertIn("без слова «стример»", titles.GAME_SYSTEM)
-
-    def test_longest_moments_in_time_order_with_the_room(self):
+    def test_longest_moments_in_time_order_with_the_room_and_speech(self):
         moments = [Moment(i * 600, i * 600 + 400 + i, "talk", f"тема {i}", "high") for i in range(titles.MAX_MOMENTS + 20)]
-        prompt = titles.build_user_prompt("Just Chatting", moments, 64)
+        prompt = titles.build_user_prompt("Just Chatting", moments, 64, [Phrase(65, 70, "привет"), Phrase(75, 80, "жук")])
         lines = [line for line in prompt.splitlines() if " talk: тема " in line]
         self.assertEqual(len(lines), titles.MAX_MOMENTS)
         self.assertNotIn("тема 0\n", prompt + "\n")
         numbers = [int(line.rsplit("тема ", 1)[1]) for line in lines]
         self.assertEqual(numbers, sorted(numbers))
-        self.assertIn("не длиннее 64 символов", prompt)
+        for words in ("разговорная часть", "arrival и incident — до 25 символов", "scene и decision — до 37",
+                      "[0:01] привет жук"):
+            self.assertIn(words, prompt)
+        game = titles.build_user_prompt("Minecraft", [Moment(0, 60, "game", "Стример строит замок", "high")], 64)
+        self.assertIn("игровая часть", game)
+        self.assertIn("headline — не больше 64 символов", game)
+        self.assertIn("game: строит замок", game)
+
+    def test_long_speech_is_thinned_evenly(self):
+        phrases = [Phrase(i * 60, i * 60 + 5, "слово " * 100) for i in range(100)]
+        text = titles.digest(phrases, limit=20_000)
+        self.assertLessEqual(len(text), 21_000)
+        self.assertEqual(len(text.splitlines()), 100)  # ни одна минута не пропала
 
 
 class SuggestTest(unittest.TestCase):
-    def run_suggest(self, category, moments, part=None):
-        calls = []
+    def run_suggest(self, *answers, category="Minecraft", moments=None, part=None):
+        calls, queue = [], list(answers)
 
         async def ask(**kw):
             calls.append(kw)
-            return {"parts": ["замок"]}, claude.Usage(1, 500, 50, 0.0001)
+            answer = queue.pop(0)
+            data = answer if isinstance(answer, dict) else {"headline": answer}
+            return {"events": [], **data}, claude.Usage(1, 500, 50, 0.0001)
 
-        result = asyncio.run(titles.suggest(ask, category=category, name="Заквиель", moments=moments, part=part))
+        moments = [Moment(0, 600, "game", "строят замок", "high")] if moments is None else moments
+        result = asyncio.run(titles.suggest(
+            ask, category=category, name="Заквиель", moments=moments, phrases=[Phrase(1, 2, "камни")], part=part))
         return result, calls
 
-    def test_prompt_depends_on_the_category(self):
-        moments = [Moment(0, 600, "game", "строят замок", "high")]
-        (parts, usage), calls = self.run_suggest("Minecraft", moments, part=7)
-        self.assertEqual((parts, usage.requests, calls[0]["system"], calls[0]["effort"]), (["замок"], 1, titles.GAME_SYSTEM, "medium"))
-        self.assertEqual((calls[0]["schema"], calls[0]["max_tokens"]), (titles.SCHEMA, titles.MAX_TOKENS))
-        _, calls = self.run_suggest("Just Chatting", moments)
-        self.assertEqual([c["system"] for c in calls], [titles.TALK_SYSTEM] * 2)  # одна тема — мало
+    def test_good_answer_is_taken_at_once(self):
+        (parts, usage), [call] = self.run_suggest("«Замок рухнул: кто виноват?»", part=7)
+        self.assertEqual((parts, usage.requests), (["Замок рухнул: кто виноват?"], 1))
+        self.assertEqual((call["system"], call["schema"], call["effort"], call["max_tokens"]),
+                         (titles.system_prompt("Minecraft"), titles.GAME_SCHEMA, "medium", titles.MAX_TOKENS))
+        self.assertIn("камни", call["user"])
 
-    def test_one_talk_topic_is_asked_again_and_the_fuller_answer_wins(self):
-        moments = [Moment(0, 600, "talk", "болтают", "high")]
+    def test_bad_answer_is_asked_again_with_the_reason(self):
+        (parts, usage), calls = self.run_suggest("Стример строит замок", "Замок рухнул на глазах")
+        self.assertEqual((parts, usage.requests), (["Замок рухнул на глазах"], 2))
+        self.assertIn("«Стример строит замок» не годится: в нём слово", calls[1]["user"])
 
-        def run(category, *answers):
-            queue = [{"parts": parts} for parts in answers]
+    def test_after_three_tries_the_least_bad_one_is_kept_without_profanity(self):
+        (parts, usage), _ = self.run_suggest("Стример строит огромный замок из камней", "пиздец", "Стример строит замок")
+        self.assertEqual((parts, usage.requests), (["Стример строит замок"], 3))
+        self.assertEqual(titles.compose(parts, "Стрим", "Minecraft", "Заквиель"), "Строит замок | Minecraft | Заквиель")
+        (parts, usage), _ = self.run_suggest("пиздец", "", "бля")
+        self.assertEqual((parts, usage.requests), ([], 3))
 
-            async def ask(**kw):
-                return queue.pop(0), claude.Usage(1, 500, 50, 0.0001)
-
-            parts, usage = asyncio.run(titles.suggest(ask, category=category, name="Заквиель", moments=moments))
-            return parts, usage.requests
-
-        self.assertEqual(run("Just Chatting", ["одна"], ["первая", "вторая"]), (["первая", "вторая"], 2))
-        self.assertEqual(run("Just Chatting", ["одна"], []), (["одна"], 2))
-        self.assertEqual(run("Just Chatting", ["первая", "вторая"]), (["первая", "вторая"], 1))
-        self.assertEqual(run("Minecraft", ["замок"]), (["замок"], 1))
-        self.assertEqual(run("Minecraft", [], ["замок"]), (["замок"], 2))
+    def test_talk_is_asked_in_parts(self):
+        answer = {"arrival": "", "incident": "Слили костюм", "scene": "спор", "decision": "уехать или остаться"}
+        (parts, _), [call] = self.run_suggest(answer, category="Just Chatting")
+        self.assertEqual(parts, ["Слили костюм: уехать или остаться?"])
+        self.assertEqual((call["system"], call["schema"]), (titles.system_prompt("Just Chatting"), titles.TALK_SCHEMA))
 
     def test_no_moments_no_request(self):
-        (parts, usage), calls = self.run_suggest("Minecraft", [])
+        (parts, usage), calls = self.run_suggest(moments=[])
         self.assertEqual((parts, usage.requests, calls), ([], 0, []))
 
 
