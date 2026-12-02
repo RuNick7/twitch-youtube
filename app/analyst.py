@@ -126,6 +126,30 @@ async def queue(app: App, vod_id: str) -> None:
     app.ai_wake.set()
 
 
+async def queue_all(app: App) -> tuple[int, float]:
+    """Разобрать заново все записи, разобранные раньше (команда /ai все). Возвращает их число и часы роликов."""
+    async with app.sessions() as session:
+        rows = (
+            await session.execute(
+                select(AiTask.vod_id, Streamer)
+                .join(Vod, Vod.id == AiTask.vod_id)
+                .join(Streamer, Streamer.id == Vod.streamer_id)
+                .where(AiTask.status != PENDING)
+                .order_by(AiTask.created_at.desc())
+            )
+        ).all()
+    vods = [vod_id for vod_id, streamer in rows if enabled(app.config(streamer))]
+    for vod_id in vods:
+        await queue(app, vod_id)
+    async with app.sessions() as session:
+        segments = (
+            await session.scalars(
+                select(Segment).where(Segment.vod_id.in_(vods), Segment.kind.is_(None), Segment.status != Status.SKIPPED)
+            )
+        ).all()
+    return len(vods), sum(end - start for seg in segments for start, end in get_spans(seg)) / 3600
+
+
 def render_report(
     seg: Segment, title: str | None, from_model: bool, chapter_lines: list[str], prefix: str = "", note: str = ""
 ) -> str:
@@ -264,7 +288,7 @@ class Analyst:
                         ask, context, phrases, category=seg.category, spans=spans, part=seg.part, effort=EFFORT
                     )
                 spec = None
-                if found is not None and faces.wanted(app.config(streamer)) and await faces.find(app, streamer):
+                if found and not found.poor and faces.wanted(app.config(streamer)) and await faces.find(app, streamer):
                     spec = await self._preview_spec(ask, seg, vod, streamer, found)
                 await self._report(seg.id, vod, streamer, found, spec)
         finally:
@@ -333,6 +357,9 @@ class Analyst:
             # свежие: номер сообщения и согласие с политикой могли появиться только что
             seg = await session.get(Segment, segment_id)
             streamer = await session.get(Streamer, streamer.id)
+        if found is not None and found.poor:
+            await self._report_unreadable(seg, vod, streamer)
+            return
         title, rows, from_model = None, [], False
         if found is not None:
             name = streamer.public_name
@@ -365,6 +392,17 @@ class Analyst:
             render_report(seg, title, from_model, lines, streamer_prefix(streamer, self.app.several), note),
             reply_to=seg.tg_message_id,
             silent=True,
+        )
+
+    async def _report_unreadable(self, seg: Segment, vod: Vod, streamer: Streamer) -> None:
+        """Расшифровка не читается (так было с испорченным звуком): ролик не трогаем и говорим об этом."""
+        async with self.app.sessions() as session, session.begin():
+            session.add(AiResult(segment_id=seg.id, from_model=False))
+        await self.app.notify(
+            f"⚠️ {streamer_prefix(streamer, self.app.several)}Расшифровка ролика «{escape(seg.title)}» получилась "
+            "неразборчивой: название, главы и превью не меняю. Разобрать ещё раз: "
+            f"/ai https://www.twitch.tv/videos/{vod.id}",
+            reply_to=seg.tg_message_id,
         )
 
     async def _vod_cost(self, vod_id: str) -> float:

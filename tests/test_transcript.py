@@ -161,7 +161,7 @@ class AudioCommandTest(unittest.TestCase):
 
 
 class AudioExtractionTest(unittest.IsolatedAsyncioTestCase):
-    async def test_last_flac_header_describes_only_its_chunk(self):
+    async def test_every_flac_header_describes_only_its_chunk(self):
         try:
             import imageio_ffmpeg
         except ImportError:
@@ -180,14 +180,16 @@ class AudioExtractionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(chunks), 2)
             first, last = chunks
             self.assertEqual(last.start, first.end)
-            with last.path.open("rb") as flac:
-                header = flac.read(42)
-            self.assertEqual(header[:4], b"fLaC")
-            stream_info = int.from_bytes(header[18:26], "big")
-            sample_rate = stream_info >> 44
-            samples = stream_info & ((1 << 36) - 1)
-            self.assertEqual(sample_rate, 16000)
-            self.assertAlmostEqual(samples / sample_rate, last.duration, delta=0.02)
+            # без пересборки у первых кусков в заголовке 0 сэмплов, и расшифровка выходит бессвязной
+            for chunk in chunks:
+                with chunk.path.open("rb") as flac:
+                    header = flac.read(42)
+                self.assertEqual(header[:4], b"fLaC", chunk.path.name)
+                stream_info = int.from_bytes(header[18:26], "big")
+                sample_rate = stream_info >> 44
+                samples = stream_info & ((1 << 36) - 1)
+                self.assertEqual(sample_rate, 16000)
+                self.assertAlmostEqual(samples / sample_rate, chunk.duration, delta=0.02, msg=chunk.path.name)
 
 
 if __name__ == "__main__":

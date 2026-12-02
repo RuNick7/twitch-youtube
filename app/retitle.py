@@ -37,6 +37,10 @@ HOLD = timedelta(hours=3)  # дольше публикацию ради назв
 HEADER = "Главы:"
 # Блок глав, который бот добавил раньше: заголовок и строки «время название» под ним
 _BLOCK = re.compile(r"\n*^" + HEADER + r"\n(?:\d{1,2}(?::\d{2}){1,2} [^\n]*(?:\n|$))+", re.M)
+# YouTube включает главы, только если первая отметка времени в описании — 00:00, а выше стоят диапазон отрезка
+# («1:14:55–6:37:19») и название стрима, где тоже бывает время
+_STAMP = re.compile(r"(?<!\d)(\d{1,2}):([0-5]\d)(?::([0-5]\d))?(?!\d)")
+_RANGE_LINE = re.compile(r"^Фрагменты? стрима .*$", re.M)
 
 _applying: set[int] = set()
 
@@ -51,13 +55,24 @@ def applies(settings: Settings, streamer: Streamer) -> bool:
     )
 
 
+def _spoken(stamp: re.Match) -> str:
+    first, second, third = stamp.groups()
+    return f"{int(first)} мин" if third is None else f"{int(first)} ч {int(second)} мин"
+
+
+def defuse(text: str) -> str:
+    """Тот же текст без всего, что YouTube принял бы за отметку времени."""
+    text = _RANGE_LINE.sub(lambda line: _STAMP.sub(_spoken, line.group(0)), text)
+    return _STAMP.sub(lambda stamp: stamp.group(0).replace(":", "."), text)
+
+
 def describe(current: str, rows: list, duration: float) -> str:
     """Описание ролика с главами rows ([секунда ролика, название]) в конце; прежний блок глав заменяется.
 
     Описание YouTube — не больше 5000 байт: главы укладываются в то, что осталось. Если уложить не меньше трёх
     не получается, описание не меняется.
     """
-    base = _BLOCK.sub("", current).rstrip()
+    base = defuse(_BLOCK.sub("", current).rstrip())
     prefix = f"{base}\n\n{HEADER}\n" if base else f"{HEADER}\n"
     fitted = chapters.fit(
         [chapters.VideoChapter(at, at, title) for at, title in rows],

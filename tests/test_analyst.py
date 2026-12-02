@@ -89,7 +89,7 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
                 data = {"chapters": [{"chapter": 0, "title": "Приветствие"}, {"chapter": 1, "title": "Чужой ролик"},
                                      {"chapter": 2, "title": "Осада замка"}, {"chapter": 3, "title": "Прощание"}]}
             else:
-                data = {"parts": ["замок пал за одну минуту!"]}
+                data = {"events": [], "headline": "замок пал за одну минуту!"}
             return data, claude.Usage(1, 100, 10, 0.001)
 
         for target, name, value in (
@@ -194,7 +194,7 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
         await self.ingest(app, chapters=[("The Witcher 3: Wild Hunt", 0, HOUR)], title="Стрим")
         await analyst.Analyst(app).tick()
         # 100 минус «The Witcher 3: Wild Hunt #1 | Стример» и разделитель
-        self.assertIn("не длиннее 60 символов", self.prompts[-1])
+        self.assertIn("headline — не больше 60 символов", self.prompts[-1])
 
     async def test_video_without_speech(self):
         self.silent = True
@@ -300,6 +300,47 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
         app.sent.clear()
         await analyst.Analyst(app).tick()
         self.assertEqual(len(app.sent), 2)
+
+    async def test_all_analysed_recordings_can_be_redone_at_once(self):
+        app = self.make_app()
+        answers = []
+
+        async def answer(text, **kwargs):
+            answers.append(text)
+
+        async def command(args):
+            await ai_command(SimpleNamespace(answer=answer), SimpleNamespace(args=args), app)
+            return answers[-1]
+
+        self.assertIn("Разобранных раньше записей нет", await command("все"))
+        await self.ingest(app)
+        await analyst.Analyst(app).tick()
+        await self.ingest(app, vod_id="2")
+        await analyst.Analyst(app).tick()
+        app.ai_wake.clear()
+        self.assertIn("записей: 2 (роликов на 2 ч", await command(" ВСЕ "))
+        self.assertEqual([task.status for task in await self.rows(AiTask)], [analyst.PENDING] * 2)
+        self.assertEqual((await self.rows(AiResult), app.ai_wake.is_set()), ([], True))
+        self.assertIn("Разобранных раньше записей нет", await command("all"))  # уже в очереди
+
+    async def test_unreadable_speech_changes_nothing(self):
+        async def garbled(client, *, system, user, schema, model, max_tokens, effort):
+            self.asked.append(effort)
+            start, end = re.search(r"Участок для разметки: (\S+)–(\S+)", user).groups()
+            rows = [(start, "0:45:00", "Неразборчивая речь без смысла"), ("0:45:00", end, "прощание")]
+            data = {"moments": [{"start": a, "end": b, "kind": "talk", "topic": t, "confidence": "low"} for a, b, t in rows]}
+            return data, claude.Usage(1, 100, 10, 0.001)
+
+        app = self.make_app()
+        await self.ingest(app)
+        with mock.patch.object(claude, "ask_json", garbled):
+            await analyst.Analyst(app).tick()
+        warning = app.sent[0]
+        self.assertIn("неразборчивой", warning.text)
+        self.assertIn("/ai https://www.twitch.tv/videos/1", warning.text)
+        self.assertEqual(self.asked, ["low"])  # ни глав, ни названия по такому тексту не заказывали
+        [result] = await self.rows(AiResult)
+        self.assertEqual((result.title, result.from_model, result.chapters, result.thumb_spec), (None, False, None, None))
 
     async def test_switched_off_after_processing(self):
         app = self.make_app()

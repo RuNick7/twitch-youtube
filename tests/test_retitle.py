@@ -33,7 +33,16 @@ OWN = "Стрим\n\nФрагмент стрима Somebody: Dota 2, 0:00–1:00
 class DescribeTest(unittest.TestCase):
     def test_chapters_go_after_the_description(self):
         text = retitle.describe(OWN, ROWS, 3600)
-        self.assertEqual(text, OWN + "\n\nГлавы:\n00:00 Приветствие\n10:00 Осада замка\n20:00 Новый ПК")
+        self.assertEqual(text, retitle.defuse(OWN) + "\n\nГлавы:\n00:00 Приветствие\n10:00 Осада замка\n20:00 Новый ПК")
+
+    def test_nothing_above_the_chapters_looks_like_a_timestamp(self):
+        own = ("СТАРТ в 17:00!\n\nФрагменты стрима Somebody: Dota 2, 42:43–1:21:29, 2:05:10–2:40:00.\n"
+               "Twitch: https://www.twitch.tv/somebody")
+        text = retitle.describe(own, ROWS, 3600)
+        self.assertIn("СТАРТ в 17.00!", text)
+        self.assertIn("Dota 2, 42 мин–1 ч 21 мин, 2 ч 5 мин–2 ч 40 мин.", text)
+        self.assertRegex(text, r"^[^:]*(?::(?!\d)[^:]*)*?00:00 Приветствие")  # первая отметка в описании — 00:00
+        self.assertEqual(retitle.describe(text, ROWS, 3600), text)
 
     def test_earlier_block_is_replaced_and_other_text_stays(self):
         once = retitle.describe(OWN, ROWS, 3600) + "\n\nДописано владельцем"
@@ -149,7 +158,7 @@ class ApplierTest(Case):
         await worker.tick()
         [(video, title, description)] = self.youtube.updates
         self.assertEqual((video, title), ("yt1", "Замок пал! | Dota 2 #1 | Стример"))
-        self.assertTrue(description.startswith(OWN) and description.endswith("20:00 Новый ПК"), description)
+        self.assertTrue(description.startswith(retitle.defuse(OWN)) and description.endswith("20:00 Новый ПК"), description)
         self.assertEqual(self.youtube.snippets["yt1"]["categoryId"], "20")
         self.assertEqual((await self.row()).title, title)
         self.assertIsNotNone((await self.row(AiResult)).applied_at)
