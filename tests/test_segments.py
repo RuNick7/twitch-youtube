@@ -182,17 +182,18 @@ class TitleTest(unittest.TestCase):
 
 class DescriptionTest(unittest.TestCase):
     def test_credit_link_and_fragment(self):
-        text = build_description("Строим замок", "Стример", "streamer", "29.09.2026", "Minecraft", [(5025, 11400)])
+        text = build_description("Строим замок", "Стример", "stream<er>", "29.09.2026", "Minecraft", [(5025, 11400)])
         self.assertIn("Фрагмент стрима Стример от 29.09.2026: Minecraft, 1:23:45–3:10:00.", text)
         self.assertIn("https://www.twitch.tv/streamer", text)
-        self.assertIn("Опубликовано с разрешения автора.", text)
+        self.assertNotIn("Опубликовано с разрешения автора.", text)
 
     def test_limits_and_forbidden_characters(self):
-        text = build_description("я<>" * 3000, "Стример", "bad<login>", "", "Minecraft", [(0, 3600)])
+        text = build_description(
+            "я<>" * 3000, "Стример", "bad<login>", "", "я" * 3000, [(0, 3600)], report_username="archive_bot",
+        )
         self.assertLessEqual(len(text.encode("utf-8")), 5000)
         self.assertNotIn("<", text)
-        self.assertIn("https://www.twitch.tv/badlogin", text)
-        self.assertIn("Опубликовано с разрешения автора.", text)
+        self.assertTrue(text.endswith("https://t.me/archive_bot?start=report"))
 
 
     def test_joined_segment_lists_all_fragments(self):

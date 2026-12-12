@@ -98,6 +98,7 @@ class ShortDescriptionTest(unittest.TestCase):
         text = build_short_description(
             "ЛОР", "ZakvielChannel", "zakvielchannel", "30.09.2026", "Portal 2",
             "https://clips.twitch.tv/x", "NIKITA3618", "https://youtu.be/abc",
+            report_username="archive_bot",
         )
         for line in (
             "ЛОР",
@@ -106,10 +107,11 @@ class ShortDescriptionTest(unittest.TestCase):
             "Клип на Twitch: https://clips.twitch.tv/x",
             "Полный стрим: https://youtu.be/abc",
             "Twitch: https://www.twitch.tv/zakvielchannel",
-            "Опубликовано с разрешения автора.",
+            "Пожаловаться на публикацию: @archive_bot в Telegram.",
             "#shorts",
         ):
             self.assertIn(line, text)
+        self.assertNotIn("Опубликовано с разрешения автора.", text)
 
     def test_meaningless_title_and_missing_video(self):
         text = build_short_description("123123", "S", "s", "", "Portal 2", "https://clips.twitch.tv/x")

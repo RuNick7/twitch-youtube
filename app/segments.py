@@ -376,8 +376,10 @@ def build_description(
     stream_date: str,
     category: str,
     spans: Iterable[Tuple[float, float]],
+    *,
+    report_username: str = "",
 ) -> str:
-    """Описание с указанием автора: этого требует разрешение стримера и правила YouTube.
+    """Описание с указанием автора и контактом для жалоб на публикацию.
 
     spans — отрезки стрима в секундах; у склеенного ролика их несколько.
     """
@@ -391,14 +393,17 @@ def build_description(
     lines += [
         f"{kind} стрима {clean_line(streamer)}{when}: {clean_line(category)}, {fmt_spans(spans)}.",
         f"Twitch: https://www.twitch.tv/{_LOGIN.sub('', streamer_login)}",
-        "",
-        "Опубликовано с разрешения автора.",
     ]
-    text = "\n".join(lines)
-    data = text.encode("utf-8")
-    if len(data) > DESCRIPTION_MAX_BYTES:
-        text = data[:DESCRIPTION_MAX_BYTES].decode("utf-8", "ignore")
-    return text
+    footer = [f"Пожаловаться на публикацию в Telegram: https://t.me/{report_username}?start=report"] if report_username else []
+    return format_description(lines, footer)
+
+
+def format_description(lines: list[str], footer: list[str]) -> str:
+    """Ограничивает объём описания, сохраняя последние строки целиком."""
+    suffix = "\n\n" + "\n".join(footer) if footer else ""
+    room = DESCRIPTION_MAX_BYTES - len(suffix.encode("utf-8"))
+    body = "\n".join(lines).encode("utf-8")[:room].decode("utf-8", "ignore")
+    return body.rstrip() + suffix
 
 
 def build_tags(*candidates: Optional[str], limit: int = TAGS_MAX_CHARS) -> List[str]:

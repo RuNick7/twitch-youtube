@@ -340,6 +340,7 @@ async def short_metadata(app: App, seg: Segment, streamer: Streamer) -> dict:
             clip_url(seg.clip_slug or ""),
             seg.clip_author,
             full_video,
+            report_username=app.report_username,
         ),
         "tags": build_tags(seg.category, streamer.title_name, name, streamer.login, "shorts", "клип", "twitch"),
     }

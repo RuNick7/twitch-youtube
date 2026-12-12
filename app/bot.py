@@ -1,14 +1,17 @@
-"""Команды и кнопки бота. Всё, кроме /start, доступно только владельцу."""
+"""Жалобы зрителей и команды управления для владельца."""
 
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 from html import escape
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import BaseFilter, Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy import func, select
@@ -65,8 +68,10 @@ from .ui import (
     permission_keyboard,
     render_consent,
     render_disconnect,
+    studio_link,
     streamer_keyboard,
     streamer_tag,
+    youtube_link,
 )
 from .worker import is_paused, set_paused
 from .youtube import AuthError, DeviceCode, YouTubeError
@@ -87,7 +92,8 @@ HELP = (
     "/disconnect [стример] — отключить YouTube-канал и удалить сохранённые о нём данные\n"
     "/status — состояние\n"
     "/ai [ссылка на VOD] — нейросети: расход за сегодня или разобрать запись заново\n"
-    "/pause [стример], /resume [стример] — остановить и продолжить загрузку и публикацию\n\n"
+    "/pause [стример], /resume [стример] — остановить и продолжить загрузку и публикацию\n"
+    "/report &lt;ссылка на ролик&gt; [пояснение] — сообщить о публикации вопреки просьбе автора\n\n"
     "Стримера можно назвать логином, ссылкой на канал или именем. Пока стример один, его можно не указывать."
 )
 PUBLISH_PLACES = {"public": "публично", "unlisted": "по ссылке"}
@@ -95,6 +101,11 @@ NAME_MAX_CHARS = 40  # имя стоит в названии каждого ро
 MESSAGE_ROOM = 3800  # сообщение Telegram вмещает 4096 символов
 RESET_WORDS = ("-", "default", "общее", "общая")  # /set <стример> <настройка> - возвращает общую настройку
 SHARED = "номера частей, плейлисты и лимит Shorts"  # что общее у каналов Twitch одного стримера (db.channel_mates)
+REPORT_HELP = (
+    "Если автор просил не публиковать ролик, пришлите ссылку на него одним сообщением. "
+    "После ссылки можно добавить пояснение, таймкод или указать, где автор об этом сказал."
+)
+VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 
 STATUS_LABELS = (
     (Status.QUEUED, "в очереди"),
@@ -126,17 +137,70 @@ router.include_router(owner)
 
 
 @router.message(CommandStart())
-async def start(message: Message, app: App) -> None:
+async def start(message: Message, command: CommandObject, app: App) -> None:
     user_id = message.from_user.id if message.from_user else None
     if app.owner_id is None:
         await message.answer(
             f"Ваш Telegram ID: <code>{user_id}</code>\n"
             "Впишите его в TELEGRAM_OWNER_ID в файле .env и перезапустите контейнер."
         )
+    elif message.chat.type == ChatType.PRIVATE and (command.args == "report" or user_id != app.owner_id):
+        await message.answer(REPORT_HELP)
     elif user_id == app.owner_id:
         await message.answer(HELP)
+
+
+def _report_video_id(link: str) -> str | None:
+    try:
+        url = urlsplit(link)
+    except ValueError:
+        return None
+    if url.scheme not in ("https", "http"):
+        return None
+    path = url.path.rstrip("/")
+    host = url.netloc.lower()
+    if host == "youtu.be":
+        video_id = path.removeprefix("/")
+    elif host not in ("youtube.com", "www.youtube.com", "m.youtube.com"):
+        return None
+    elif path == "/watch":
+        video_id = parse_qs(url.query).get("v", [""])[0]
+    elif path.startswith(("/shorts/", "/live/")) and path.count("/") == 2:
+        video_id = path.rsplit("/", 1)[-1]
     else:
-        log.info("Сообщение от постороннего пользователя %s", user_id)
+        return None
+    return video_id if VIDEO_ID.fullmatch(video_id) else None
+
+
+@router.message(F.chat.type == ChatType.PRIVATE, Command("report"))
+@router.message(F.chat.type == ChatType.PRIVATE, F.text.regexp(r"(?i)^\s*https?://"))
+async def report(message: Message, app: App, command: CommandObject | None = None) -> None:
+    if app.owner_id is None:
+        await message.answer("Приём жалоб пока недоступен.")
+        return
+    parts = ((command.args if command else message.text) or "").split(maxsplit=1)
+    video_id = _report_video_id(parts[0]) if parts else None
+    if video_id is None:
+        await message.answer(REPORT_HELP)
+        return
+    details = parts[1] if len(parts) == 2 else ""
+    text = (
+        "⚠️ <b>Жалоба на публикацию</b>\n"
+        "Зритель сообщает, что автор просил не публиковать ролик.\n"
+        f"{youtube_link(video_id)}\n"
+        f'<a href="{studio_link(video_id)}">Открыть в YouTube Studio</a>'
+    )
+    if details:
+        text += f"\n\nПояснение зрителя:\n{escape(details[:1500])}"
+    try:
+        delivered = await app.notify(text)
+    except TelegramForbiddenError:
+        log.warning("Не удалось доставить жалобу владельцу: Telegram запретил отправку")
+        delivered = None
+    await message.answer(
+        "Спасибо, жалоба передана владельцу канала."
+        if delivered else "Не удалось передать жалобу. Попробуйте отправить её позже."
+    )
 
 
 @owner.message(Command("help"))

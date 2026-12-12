@@ -49,6 +49,7 @@ class App:
     pending_adds: dict[str, tuple[str, str | None]] = field(default_factory=dict)
     tasks: set[asyncio.Task] = field(default_factory=set)
     warned: set[str] = field(default_factory=set)  # о чём уже сообщали в этом запуске, чтобы не повторяться
+    report_username: str = ""
 
     @property
     def owner_id(self) -> int | None:

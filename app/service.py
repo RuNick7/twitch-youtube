@@ -342,6 +342,7 @@ def build_metadata(app: App, seg: Segment, vod: Vod, streamer: Streamer) -> dict
             local_time(vod.started_at, app.tz, "%d.%m.%Y"),
             seg.category,
             get_spans(seg),
+            report_username=app.report_username,
         ),
         "tags": build_tags(seg.category, streamer.title_name, name, streamer.login, "стрим", "twitch"),
     }

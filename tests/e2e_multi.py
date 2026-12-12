@@ -375,6 +375,9 @@ async def main():
     def process(vod_id):
         tg.push_text(OWNER, f"/process https://www.twitch.tv/videos/{vod_id}")
 
+    def description(title):
+        return next(v["meta"]["snippet"]["description"] for v in google.sessions.values() if v["title"] == title)
+
     done = (Status.PUBLISHED,)
     t0 = time.monotonic()
 
@@ -400,6 +403,30 @@ async def main():
           "пока стример один, /youtube не спрашивает, чей канал", text[:200])
     answer = await press(consent, "Отмена")
     check(answer == "Отменено" and not tg.messages[consent]["markup"], "«Отмена» убирает кнопки")
+
+    viewer = OWNER + 1
+
+    def viewer_reply(needle):
+        return any(m["chat"] == viewer and needle in m["text"] for m in tg.messages.values())
+
+    tg.push_text(viewer, "/start report")
+    await wait_for(lambda: viewer_reply("пришлите ссылку"), 30, "инструкция зрителю")
+    check(not viewer_reply("/process"), "зрителю показана инструкция по жалобам без команд владельца")
+    since = tg.next_message_id
+    tg.push_text(viewer, "/report https://youtu.be.example/abcDEF012_-")
+    await wait_for(
+        lambda: any(mid > since and m["chat"] == viewer for mid, m in tg.messages.items()),
+        30, "подсказка вместо приёма жалобы с посторонней ссылкой",
+    )
+    check(tg.find("Жалоба на публикацию", since) is None, "посторонняя ссылка не пересылается владельцу")
+    since = tg.next_message_id
+    tg.push_text(viewer, "https://www.youtube.com/shorts/abcDEF012_-?si=share\nАвтор попросил скрыть <фрагмент> в 1:25")
+    mid = await wait_for(lambda: tg.find("Жалоба на публикацию", since), 30, "жалоба у владельца")
+    text = tg.messages[mid]["text"]
+    check("https://youtu.be/abcDEF012_-" in text and "https://studio.youtube.com/video/abcDEF012_-/edit" in text
+          and "Автор попросил скрыть &lt;фрагмент&gt; в 1:25" in text,
+          "владелец получает ссылку и пояснение зрителя", text)
+    await wait_for(lambda: viewer_reply("жалоба передана"), 30, "подтверждение зрителю")
 
     print("\n== 1. /add с отметкой о разрешении, /name, /streamers", flush=True)
     _, text = await ask("/add", "Укажите канал на Twitch")
@@ -468,6 +495,8 @@ async def main():
           "номера частей у каждого стримера свои: у Альфы Minecraft тоже «Часть 1»", [r.title for r in a_rows])
     check(all(google.uploaders.get(r.title) == "RT-0" for r in a_rows), "ролики Альфы загружены с токеном её канала",
           google.uploaders)
+    check("https://t.me/test_bot?start=report" in description(a_rows[0].title),
+          "описание ролика ведёт в Telegram-бота для жалоб")
     check((await streamer("beta_channel")).paused and not (await streamer("alpha_channel")).paused
           and [r.status for r in await segs("9000001")] == [Status.QUEUED, Status.QUEUED],
           "на паузе только Бета, её ролики ждут; Альфа загружает и публикует")
@@ -697,6 +726,7 @@ async def main():
           "Shorts названы и загружены по своим стримерам", (a_s[0].title, b_s[0].title))
     check(tg.messages[b_s[0].tg_message_id]["text"].splitlines()[1] == BETA, "в карточке Shorts имя и хештег стримера",
           tg.messages[b_s[0].tg_message_id]["text"])
+    check("@test_bot в Telegram" in description(b_s[0].title), "в описании Shorts указан бот для жалоб")
     await wait_for(lambda: {"Shorts | Альфа", "Shorts | Бета"} <= {p["title"] for p in google.playlists.values()},
                    30, "плейлисты Shorts")
     check(True, "у каждого стримера свой плейлист Shorts")

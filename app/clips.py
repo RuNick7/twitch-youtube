@@ -13,12 +13,12 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 
 from .segments import (
     _LOGIN,
-    DESCRIPTION_MAX_BYTES,
     TITLE_MAX_CHARS,
     TITLE_SEPARATOR,
     _shorten,
     build_title,
     clean_line,
+    format_description,
 )
 
 _LETTER = re.compile(r"[^\W\d_]")
@@ -130,6 +130,8 @@ def build_short_description(
     clip_link: str,
     author: Optional[str] = None,
     full_video: Optional[str] = None,
+    *,
+    report_username: str = "",
 ) -> str:
     """Описание Shorts: откуда клип, кто его сделал, ссылка на полный ролик стрима и на Twitch."""
     lines = []
@@ -143,15 +145,8 @@ def build_short_description(
     lines.append(f"Клип на Twitch: {clip_link}")
     if full_video:
         lines.append(f"Полный стрим: {full_video}")
-    lines += [
-        f"Twitch: https://www.twitch.tv/{_LOGIN.sub('', streamer_login)}",
-        "",
-        "Опубликовано с разрешения автора.",
-        "",
-        "#shorts",
-    ]
-    text = "\n".join(lines)
-    data = text.encode("utf-8")
-    if len(data) > DESCRIPTION_MAX_BYTES:
-        text = data[:DESCRIPTION_MAX_BYTES].decode("utf-8", "ignore")
-    return text
+    lines.append(f"Twitch: https://www.twitch.tv/{_LOGIN.sub('', streamer_login)}")
+    footer = []
+    if report_username:
+        footer += [f"Пожаловаться на публикацию: @{report_username} в Telegram.", ""]
+    return format_description(lines, [*footer, "#shorts"])

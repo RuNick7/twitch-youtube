@@ -62,7 +62,7 @@ async def main() -> None:
         settings.telegram_bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True),
     )
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as http:
+    async with bot, httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as http:
         app = App(
             settings=settings,
             sessions=sessions,
@@ -72,6 +72,8 @@ async def main() -> None:
             vault=Vault(settings.secret_key),
             tz=ZoneInfo(settings.tz),
         )
+        if app.owner_id is not None:
+            app.report_username = (await bot.me()).username or ""
         app.ytdlp_version = await ytdlp_version()
         log.info("yt-dlp: %s", app.ytdlp_version)
         log.info("Стримеры: %s", ", ".join(streamer.login for streamer in await watched(app)))
@@ -101,7 +103,6 @@ async def main() -> None:
         try:
             await dispatcher.start_polling(bot)
         finally:
-            await bot.session.close()
             await engine.dispose()
 
 
