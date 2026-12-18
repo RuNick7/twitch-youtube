@@ -41,6 +41,8 @@ LABELS = {
     "rejected": "отклонён",
     "failed": "завершился ошибкой",
 }
+BEFORE_SLOT = timedelta(minutes=5)
+AFTER_SLOT = timedelta(minutes=1)
 
 
 class TikTokAction(CallbackData, prefix="tt"):
@@ -66,6 +68,31 @@ def _known_clip(draft: TikTokDraft) -> Clip:
         draft.clip_id, draft.slug, "", 0, draft.duration,
         vod_id=draft.source_vod_id, vod_offset=draft.vod_offset,
     )
+
+
+def _next_post_check(
+    now: datetime, status: str, due_at: datetime | None, updated_at: datetime | None = None,
+) -> datetime:
+    if status == "scheduled":
+        if due_at is None:
+            return now + timedelta(hours=1)
+        before_slot = due_at - BEFORE_SLOT
+        if now < before_slot:
+            return before_slot
+        after_slot = due_at + AFTER_SLOT
+        if now < after_slot:
+            return after_slot
+    since = (updated_at or due_at) if status == "sending" else due_at
+    if since is None or since > now:
+        return now + timedelta(minutes=5)
+    elapsed = now - since
+    if elapsed < timedelta(minutes=5):
+        return now + timedelta(minutes=1)
+    if elapsed < timedelta(hours=1):
+        return now + timedelta(minutes=10)
+    if elapsed < timedelta(days=1):
+        return now + timedelta(hours=1)
+    return now + timedelta(hours=6)
 
 
 class TikTok:
@@ -251,7 +278,12 @@ class TikTok:
                 if draft.status == "creating" and not draft.error:
                     await self._await_reconciliation(draft, str(exc))
                 else:
-                    await self._change(draft, next_at=utcnow() + timedelta(minutes=5))
+                    now = utcnow()
+                    retry = now + timedelta(minutes=5)
+                    if draft.status == "queued":
+                        due_at = as_utc(draft.due_at) if draft.due_at else None
+                        retry = max(retry, _next_post_check(now, "scheduled", due_at))
+                    await self._change(draft, next_at=retry)
             else:
                 await self._fail(draft, str(exc))
         return True
@@ -434,11 +466,9 @@ class TikTok:
                 notice="published", next_at=utcnow(),
             )
         else:
-            now = utcnow()
-            due_at = datetime.fromisoformat(post["dueAt"]) if post.get("dueAt") else None
-            next_check = now + timedelta(minutes=1)
-            if due_at:
-                next_check = max(next_check, min(as_utc(due_at), now + timedelta(minutes=15)))
+            due_at = as_utc(datetime.fromisoformat(post["dueAt"])) if post.get("dueAt") else None
+            updated_at = as_utc(datetime.fromisoformat(post["updatedAt"])) if post.get("updatedAt") else None
+            next_check = _next_post_check(utcnow(), post["status"], due_at, updated_at)
             await self._change(draft, due_at=due_at, next_at=next_check)
 
     async def _fail(self, draft: TikTokDraft, reason: str, **values) -> None:
