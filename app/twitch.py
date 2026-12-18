@@ -25,12 +25,16 @@ USERS_QUERY = (
 )
 USERS_PER_QUERY = 50
 NAME_QUERY = "query($login: String!) { user(login: $login) { login displayName } }"
-# Клипы за последние 7 дней, самые просматриваемые первыми
+# Метаданные одинаковы для мониторинга и клипа по ссылке.
+CLIP_FIELDS = (
+    "id slug title viewCount durationSeconds createdAt curator { displayName login } "
+    "game { name } video { id title } videoOffsetSeconds"
+)
 CLIPS_QUERY = (
     "query($login: String!) { user(login: $login) { clips(first: 50, criteria: {period: LAST_WEEK, sort: VIEWS_DESC}) "
-    "{ edges { node { id slug title viewCount durationSeconds createdAt curator { displayName login } "
-    "game { name } video { id title } videoOffsetSeconds } } } } }"
+    f"{{ edges {{ node {{ {CLIP_FIELDS} }} }} }} }} }}"
 )
+CLIP_QUERY = f"query($slug: ID!) {{ clip(slug: $slug) {{ {CLIP_FIELDS} broadcaster {{ login }} }} }}"
 
 
 class TwitchError(RuntimeError):
@@ -94,6 +98,13 @@ async def popular_clips(http: httpx.AsyncClient, channel: str, client: str) -> l
     """Клипы канала за последние 7 дней, самые просматриваемые первыми (сырые объекты GraphQL)."""
     user = await _user(http, CLIPS_QUERY, channel, client)
     return [edge["node"] for edge in ((user.get("clips") or {}).get("edges") or []) if edge.get("node")]
+
+
+async def clip_details(http: httpx.AsyncClient, slug: str, client: str) -> dict:
+    clip = (await _gql(http, CLIP_QUERY, {"slug": slug}, client)).get("clip")
+    if not clip:
+        raise TwitchError("клип не найден или недоступен")
+    return clip
 
 
 async def live_states(http: httpx.AsyncClient, logins: list[str], client: str) -> dict[str, LiveState | None]:

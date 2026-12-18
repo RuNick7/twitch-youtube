@@ -19,6 +19,7 @@ from typing import AsyncGenerator
 
 from sqlalchemy import func, select
 
+from .buffer import BufferError
 from .clips import Clip, build_short_description, build_short_title, choose, clip_url, parse_clip
 from .config import Settings
 from .consent import SHORTS_SINCE, accepted_version
@@ -39,7 +40,7 @@ from .db import (
 )
 from .segments import FALLBACK_CATEGORY, build_tags, category_warnings, is_short_reason, skip_reason
 from .service import update_segment, video_metadata
-from .tools import ToolError, run
+from .tools import ToolError, download_clip, run
 from .twitch import client_id, popular_clips
 from .ui import local_time, render_segment, youtube_link
 from .youtube import StreamFactory
@@ -97,6 +98,16 @@ class ShortsScout:
     async def scan(self) -> int:
         """Ставит в очередь новые клипы всех стримеров и возвращает, сколько Shorts добавлено (вместе с пропущенными)."""
         app = self.app
+        clips_by_login: dict[str, list[Clip]] = {}
+        if app.tiktok:
+            for login in app.tiktok.accounts:
+                try:
+                    await app.tiktok.discover(login, await self._popular(login, clips_by_login))
+                except BufferError as exc:
+                    log.warning("TikTok %s: %s", login, exc)
+                except Exception:
+                    self.client = None
+                    log.exception("Не удалось проверить клипы для TikTok %s", login)
         async with app.sessions() as session:
             streamers = await all_streamers(session, connected=True, watched=True)
             stored = list((await session.scalars(select(Segment).where(Segment.kind == SHORT))).all())
@@ -116,7 +127,7 @@ class ShortsScout:
                 if not settings.shorts or accepted_version(streamer) < SHORTS_SINCE:
                     continue
                 try:
-                    candidates += await self._candidates(streamer, settings)
+                    candidates += await self._candidates(streamer, settings, clips_by_login)
                 except Exception:
                     self.client = None  # вдруг Twitch сменил ID клиента: возьмём свежий у yt-dlp
                     log.exception("Не удалось проверить клипы канала %s", streamer.login)
@@ -125,20 +136,28 @@ class ShortsScout:
             app.wake.set()
         return added
 
-    async def _candidates(self, streamer: Streamer, settings: Settings) -> list[Candidate]:
+    async def _popular(self, login: str, cache: dict[str, list[Clip]]) -> list[Clip]:
+        if login not in cache:
+            if self.client is None:
+                self.client = await client_id()
+            nodes = await popular_clips(self.app.http, login, self.client)
+            cache[login] = [clip for clip in map(parse_clip, nodes) if clip]
+        return cache[login]
+
+    async def _candidates(
+        self, streamer: Streamer, settings: Settings, clips_by_login: dict[str, list[Clip]],
+    ) -> list[Candidate]:
         """Новые клипы канала от shorts_min_views просмотров, самые просматриваемые первыми."""
         app = self.app
         async with app.sessions() as session:
             stored = list(
                 (await session.scalars(select(Segment).where(Segment.vod_id == clips_vod_id(streamer.login)))).all()
             )
-        if self.client is None:
-            self.client = await client_id()
-        clips = [clip for clip in map(parse_clip, await popular_clips(app.http, streamer.login, self.client)) if clip]
+        clips = await self._popular(streamer.login, clips_by_login)
         candidates = []
         for clip in choose(clips, settings.shorts_min_views, [_stored_clip(row) for row in stored]):
-            stream_title, covering = await self._context(streamer, clip)
-            reason = self._skip_reason(settings, clip, stream_title, covering)
+            stream_title, covering = await clip_context(app, streamer.login, clip)
+            reason = clip_skip_reason(settings, clip, stream_title, covering)
             candidates.append(Candidate(streamer, settings, clip, stream_title, reason))
         return candidates
 
@@ -169,46 +188,6 @@ class ShortsScout:
             )
             added += 1
         return added
-
-    async def _context(self, streamer: Streamer, clip: Clip) -> tuple[str | None, Segment | None]:
-        """Название стрима в момент клипа и сегмент VOD, в который клип попадает, если VOD нарезан."""
-        async with self.app.sessions() as session:
-            covering = None
-            if clip.vod_id and clip.vod_offset is not None:
-                segments = (
-                    await session.scalars(select(Segment).where(Segment.vod_id == clip.vod_id, Segment.kind.is_(None)))
-                ).all()
-                covering = next(
-                    (s for s in segments if any(start <= clip.vod_offset < end for start, end in get_spans(s))), None
-                )
-            change = None
-            if clip.created_at is not None:
-                change = await session.scalar(
-                    select(TitleChange)
-                    .where(
-                        TitleChange.channel == streamer.login,
-                        TitleChange.at <= clip.created_at,
-                        TitleChange.at >= clip.created_at - timedelta(days=1),
-                    )
-                    .order_by(TitleChange.at.desc())
-                    .limit(1)
-                )
-        title = (covering.stream_title if covering else None) or (change.title if change else None) or clip.vod_title
-        return title, covering
-
-    def _skip_reason(
-        self, settings: Settings, clip: Clip, stream_title: str | None, covering: Segment | None
-    ) -> str | None:
-        """Те же фильтры, что для сегментов: клипы из сериалов и фильмов не загружаются."""
-        if covering is not None and covering.status == Status.SKIPPED and not is_short_reason(covering.reason):
-            return f"клип из части стрима, которая не загружается: {covering.reason}"
-        return skip_reason(
-            clip.category or FALLBACK_CATEGORY,
-            " ".join(text for text in (stream_title, clip.vod_title, clip.title) if text),
-            keywords=settings.keywords,
-            title_categories=settings.title_categories,
-            categories=settings.skipped_categories,
-        )
 
     async def _add(
         self, streamer: Streamer, settings: Settings, clip: Clip, stream_title: str | None, reason: str | None
@@ -259,6 +238,46 @@ class ShortsScout:
                 path.unlink(missing_ok=True)
 
 
+async def clip_context(app: App, login: str, clip: Clip) -> tuple[str | None, Segment | None]:
+    """Название стрима в момент клипа и сегмент VOD, в который клип попадает, если VOD нарезан."""
+    async with app.sessions() as session:
+        covering = None
+        if clip.vod_id and clip.vod_offset is not None:
+            segments = (
+                await session.scalars(select(Segment).where(Segment.vod_id == clip.vod_id, Segment.kind.is_(None)))
+            ).all()
+            covering = next(
+                (s for s in segments if any(start <= clip.vod_offset < end for start, end in get_spans(s))), None
+            )
+        change = None
+        if clip.created_at is not None:
+            change = await session.scalar(
+                select(TitleChange)
+                .where(
+                    TitleChange.channel == login,
+                    TitleChange.at <= clip.created_at,
+                    TitleChange.at >= clip.created_at - timedelta(days=1),
+                )
+                .order_by(TitleChange.at.desc())
+                .limit(1)
+            )
+    title = (covering.stream_title if covering else None) or (change.title if change else None) or clip.vod_title
+    return title, covering
+
+def clip_skip_reason(
+    settings: Settings, clip: Clip, stream_title: str | None, covering: Segment | None
+) -> str | None:
+    """Те же фильтры, что для сегментов: клипы из сериалов и фильмов не загружаются."""
+    if covering is not None and covering.status == Status.SKIPPED and not is_short_reason(covering.reason):
+        return f"клип из части стрима, которая не загружается: {covering.reason}"
+    return skip_reason(
+        clip.category or FALLBACK_CATEGORY,
+        " ".join(text for text in (stream_title, clip.vod_title, clip.title) if text),
+        keywords=settings.keywords,
+        title_categories=settings.title_categories,
+        categories=settings.skipped_categories,
+    )
+
 def _stored_clip(row: Segment) -> Clip:
     """Клип уже созданного Shorts — чтобы не взять его или тот же момент ещё раз."""
     return Clip(
@@ -279,13 +298,7 @@ async def render_short(link: str, out: Path) -> None:
     source = out.with_name(f"{out.stem}.source.mp4")
     draft = out.with_name(f"{out.stem}.draft.mp4")
     try:
-        code, _, err = await run(
-            "yt-dlp", "--no-warnings", "-q", "--no-part", "--force-overwrites",
-            "-f", "best[height<=1080]/best", "-o", str(source), link,
-            timeout=300,
-        )
-        if code != 0 or not source.exists():
-            raise ToolError(f"клип не скачался: {err.strip()[-300:] or code}")
+        await download_clip(link, source)
         code, _, err = await run(
             imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
             "-filter_complex", VERTICAL_FILTER, "-map", "[v]", "-map", "0:a?",

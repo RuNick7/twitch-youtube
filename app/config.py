@@ -2,16 +2,28 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import List, Literal
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import Field, SecretStr, TypeAdapter, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .segments import split_list
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class BufferAccount:
+    api_key: SecretStr
+    organization_id: str
+    channel_id: str
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key.get_secret_value() and self.organization_id and self.channel_id)
 
 
 class Settings(BaseSettings):
@@ -20,7 +32,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_ignore_empty=True, extra="ignore")
 
     telegram_bot_token: str
-    # Пока не задан, бот в ответ на /start присылает ID собеседника и больше ничего не делает
+    # Пока не задан, /start присылает ID собеседника. Команды владельца и уведомления требуют его настройки.
     telegram_owner_id: int | None = None
 
     # Логин стримера: twitch.tv/<логин>
@@ -32,6 +44,23 @@ class Settings(BaseSettings):
     # OAuth-клиент Google типа «TVs and Limited Input devices»
     google_client_id: str = ""
     google_client_secret: str = ""
+
+    # Совместимость с первым вариантом настроек 5opka.
+    buffer_api_key: SecretStr = SecretStr("")
+    buffer_organization_id: str = ""
+    buffer_tiktok_channel_id: str = ""
+
+    buffer_5opka_api_key: SecretStr = SecretStr("")
+    buffer_5opka_organization_id: str = ""
+    buffer_5opka_tiktok_channel_id: str = ""
+    buffer_zakviel_api_key: SecretStr = SecretStr("")
+    buffer_zakviel_organization_id: str = ""
+    buffer_zakviel_tiktok_channel_id: str = ""
+    buffer_t2x2_api_key: SecretStr = SecretStr("")
+    buffer_t2x2_organization_id: str = ""
+    buffer_t2x2_tiktok_channel_id: str = ""
+    tiktok_min_views: int = 100
+    tiktok_edit_window_sec: int = Field(default=60, ge=0)
 
     # Ключ шифрования токенов в базе (Fernet)
     secret_key: str
@@ -110,6 +139,28 @@ class Settings(BaseSettings):
 
     upload_chunk_mb: int = 32
     upload_limit_mbit: int = 200
+
+    @property
+    def legacy_buffer_account(self) -> BufferAccount:
+        return BufferAccount(self.buffer_api_key, self.buffer_organization_id, self.buffer_tiktok_channel_id)
+
+    @property
+    def tiktok_accounts(self) -> dict[str, BufferAccount]:
+        five = BufferAccount(
+            self.buffer_5opka_api_key, self.buffer_5opka_organization_id, self.buffer_5opka_tiktok_channel_id,
+        )
+        if not (five.api_key.get_secret_value() or five.organization_id or five.channel_id):
+            five = self.legacy_buffer_account
+        accounts = {
+            "5opka": five,
+            "zakvielchannel": BufferAccount(
+                self.buffer_zakviel_api_key, self.buffer_zakviel_organization_id, self.buffer_zakviel_tiktok_channel_id,
+            ),
+            "t2x2": BufferAccount(
+                self.buffer_t2x2_api_key, self.buffer_t2x2_organization_id, self.buffer_t2x2_tiktok_channel_id,
+            ),
+        }
+        return {login: account for login, account in accounts.items() if account.configured}
 
     @property
     def db_path(self) -> Path:
