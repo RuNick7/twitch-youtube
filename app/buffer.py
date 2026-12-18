@@ -192,7 +192,7 @@ class BufferClient:
 
     async def post(self, post_id: str) -> dict:
         result = await self._graphql(
-            f"query TikTokPost($input: PostInput!) {{ post(input: $input) {{ {POST_FIELDS} }} }}",
+            f"query TikTokPost($input: PostInput!) {{ post(input: $input) {{ {POST_FIELDS} updatedAt }} }}",
             {"input": {"id": post_id}},
         )
         post = result.get("post")

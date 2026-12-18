@@ -19,7 +19,7 @@ from app.buffer import API_URL, UPLOAD_URL, BufferError
 from app.clips import Clip
 from app.config import Settings
 from app.context import App
-from app.db import TikTokDraft, init_db, make_engine, utcnow
+from app.db import TikTokDraft, as_utc, init_db, make_engine, utcnow
 from app.shorts import ShortsScout
 from app.tiktok import TikTok, caption_prefix, caption_text
 
@@ -55,6 +55,8 @@ class TikTokTest(unittest.IsolatedAsyncioTestCase):
         self.create_timeout = False
         self.search_visible = True
         self.post_status = "scheduled"
+        self.post_reads = 0
+        self.post_updated_at = None
         self.service = "tiktok"
         self.service_id = "account"
         self.now_slot = utcnow().isoformat()
@@ -78,7 +80,8 @@ class TikTokTest(unittest.IsolatedAsyncioTestCase):
         query, variables = payload["query"], payload["variables"]
         post = {
             "id": "post", "channelId": "channel", "schedulingType": "automatic", "status": self.post_status,
-            "dueAt": self.now_slot, "externalLink": "https://www.tiktok.com/@operator/video/123",
+            "dueAt": self.now_slot, "updatedAt": self.post_updated_at,
+            "externalLink": "https://www.tiktok.com/@operator/video/123",
             "error": {"message": "Test publication failure"} if self.post_status == "error" else None,
         }
         if "query TikTokChannels" in query:
@@ -122,6 +125,7 @@ class TikTokTest(unittest.IsolatedAsyncioTestCase):
         else:
             self.assertIn("query TikTokPost", query)
             self.assertEqual(variables, {"input": {"id": "post"}})
+            self.post_reads += 1
             data = {"post": post}
         return httpx.Response(200, json={"data": data})
 
@@ -175,6 +179,68 @@ class TikTokTest(unittest.IsolatedAsyncioTestCase):
         published = await self.tiktok.get(draft.id)
         self.assertEqual(published.status, "published")
         self.assertIn(published.external_link, self.app.bot.send_message.call_args.args[1])
+
+    async def test_future_post_waits_for_the_slot_across_restart(self):
+        due = utcnow() + timedelta(days=3)
+        self.now_slot = due.isoformat()
+        draft = await self.prepare()
+        await self.send()
+        await self.tick()  # уведомление о постановке в очередь
+        await self.tick()  # первая сверка Buffer
+
+        before_slot = due - timedelta(minutes=5)
+        self.assertEqual(as_utc((await self.tiktok.get(draft.id)).next_at), before_slot)
+        worker = TikTok(self.app)
+        with patch("app.tiktok.utcnow", return_value=due - timedelta(hours=12)):
+            self.assertFalse(await worker.tick())
+        self.assertEqual(self.post_reads, 1)
+
+        with patch("app.tiktok.utcnow", return_value=before_slot):
+            self.assertTrue(await worker.tick())
+        after_slot = due + timedelta(minutes=1)
+        self.assertEqual(as_utc((await worker.get(draft.id)).next_at), after_slot)
+        with patch("app.tiktok.utcnow", return_value=due):
+            self.assertFalse(await worker.tick())
+        self.assertEqual(self.post_reads, 2)
+
+        self.post_status = "sent"
+        with patch("app.tiktok.utcnow", return_value=after_slot):
+            self.assertTrue(await worker.tick())
+            self.assertTrue(await worker.tick())  # уведомление о публикации
+            self.assertFalse(await worker.tick())
+        self.assertEqual((await worker.get(draft.id)).status, "published")
+        self.assertEqual(self.post_reads, 3)
+
+    async def test_long_publication_delays_increase_the_poll_interval(self):
+        due = utcnow() + timedelta(days=1)
+        self.now_slot = due.isoformat()
+        draft = await self.prepare()
+        await self.send()
+        await self.tick()
+
+        for elapsed, wait in (
+            (timedelta(minutes=1), timedelta(minutes=1)),
+            (timedelta(minutes=5), timedelta(minutes=10)),
+            (timedelta(hours=1), timedelta(hours=1)),
+            (timedelta(days=1), timedelta(hours=6)),
+        ):
+            with self.subTest(elapsed=elapsed), patch("app.tiktok.utcnow", return_value=due + elapsed):
+                await self.tick()
+                saved = await self.tiktok.get(draft.id)
+                self.assertEqual(as_utc(saved.next_at), due + elapsed + wait)
+                self.assertEqual(saved.status, "queued")
+
+    async def test_sending_post_is_checked_before_its_old_slot(self):
+        self.now_slot = (utcnow() + timedelta(days=3)).isoformat()
+        draft = await self.prepare()
+        await self.send()
+        await self.tick()
+        self.post_status = "sending"  # «Опубликовать сейчас» в Buffer
+        sending_at = utcnow()
+        self.post_updated_at = sending_at.isoformat()
+        with patch("app.tiktok.utcnow", return_value=sending_at):
+            await self.tick()
+        self.assertEqual(as_utc((await self.tiktok.get(draft.id)).next_at), sending_at + timedelta(minutes=1))
 
     async def test_restart_after_preview_only_creates_once(self):
         draft = await self.prepare()
