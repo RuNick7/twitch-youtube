@@ -11,12 +11,13 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 from aiogram import F, Router
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import BaseFilter, Command, CommandObject, CommandStart
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, ForceReply, FSInputFile, Message
 from sqlalchemy import func, select
 
 from . import analyst, consent, faces, limits, retitle, streamers, thumbs
+from .buffer import BufferError
 from .config import describe_settings
 from .context import App
 from .db import (
@@ -45,6 +46,7 @@ from .service import (
     status_counts,
 )
 from .tools import ToolError, fetch_vod_info
+from .tiktok import CAPTION_LIMIT, LABELS, LAYOUTS, TikTokAction, caption_prefix, caption_text
 from .twitch import TwitchError, channel_display_name, client_id
 from .ui import (
     ACCEPT,
@@ -89,6 +91,7 @@ HELP = (
     "/set &lt;стример&gt; [настройка значение] — свои настройки стримера\n"
     "/remove &lt;стример&gt; — перестать следить за стримером\n"
     "/youtube [стример] — подключить YouTube-канал\n"
+    "/tiktok &lt;ссылка на Twitch-клип&gt; — отправить клип 5opka, Заквиеля или T2x2 на автопубликацию\n"
     "/disconnect [стример] — отключить YouTube-канал и удалить сохранённые о нём данные\n"
     "/status — состояние\n"
     "/ai [ссылка на VOD] — нейросети: расход за сегодня или разобрать запись заново\n"
@@ -206,6 +209,91 @@ async def report(message: Message, app: App, command: CommandObject | None = Non
 @owner.message(Command("help"))
 async def show_help(message: Message) -> None:
     await message.answer(HELP)
+
+
+@owner.message(Command("tiktok"), F.chat.type == "private")
+async def tiktok_command(message: Message, command: CommandObject, app: App) -> None:
+    if not command.args:
+        await message.answer("Пришлите /tiktok &lt;ссылка на клип 5opka, Заквиеля или T2x2&gt;.")
+        return
+    try:
+        draft, started = await app.tiktok.manual(command.args)
+    except (BufferError, ValueError, TwitchError, ToolError) as exc:
+        await message.answer(f"Черновик TikTok не создан. {escape(str(exc)[:350])}")
+        return
+    if started:
+        await message.answer(f"Готовлю TikTok #{draft.id} для автоматической публикации.")
+    else:
+        await message.answer(f"TikTok #{draft.id} уже есть: {LABELS[draft.status]}.")
+
+
+_TIKTOK_CAPTION_PROMPT = re.compile(r"^Подпись TikTok #(\d+) · версия (\d+)\n")
+
+
+def _tiktok_caption_reply(message: Message) -> bool:
+    reply = message.reply_to_message
+    return bool(
+        reply and reply.from_user and reply.from_user.id == message.bot.id
+        and _TIKTOK_CAPTION_PROMPT.match(reply.text or "")
+    )
+
+
+@owner.message(F.chat.type == "private", F.text, _tiktok_caption_reply)
+async def tiktok_caption(message: Message, app: App) -> None:
+    match = _TIKTOK_CAPTION_PROMPT.match(message.reply_to_message.text)
+    draft = await app.tiktok.get(int(match[1]))
+    if not draft or draft.revision != int(match[2]) or not app.tiktok.can_edit(draft):
+        await message.answer("Карточка устарела. Если ещё доступна правка, используйте актуальный предпросмотр.")
+        return
+    caption = caption_text(draft.login, message.text)
+    if len(caption) > CAPTION_LIMIT:
+        await message.answer(f"Подпись должна помещаться в {CAPTION_LIMIT} символов вместе с обязательным началом.")
+    elif await app.tiktok.edit(draft, caption=caption):
+        await message.answer("Подпись сохранена. Обновляю карточку.")
+    else:
+        await message.answer("Карточка устарела. Откройте актуальный предпросмотр.")
+
+
+@owner.callback_query(TikTokAction.filter(), F.message.chat.type == "private")
+async def tiktok_button(query: CallbackQuery, callback_data: TikTokAction, app: App) -> None:
+    draft = await app.tiktok.get(callback_data.draft_id)
+    if (
+        not isinstance(query.message, Message)
+        or draft is None or not app.tiktok.can_edit(draft) or draft.revision != callback_data.revision
+        or draft.tg_message_id != query.message.message_id
+    ):
+        await query.answer("Эта карточка уже обработана или устарела.")
+        return
+    action = callback_data.action
+    if action in LAYOUTS:
+        if action == draft.layout:
+            await query.answer(f"Этот предпросмотр уже в формате {LAYOUTS[action]}.")
+        elif await app.tiktok.edit(draft, layout=action):
+            await query.answer(f"Готовлю предпросмотр {LAYOUTS[action]}.")
+        else:
+            await query.answer("Карточка уже изменилась.")
+    elif action == "caption":
+        await query.answer()
+        await query.message.reply(
+            f"Подпись TikTok #{draft.id} · версия {draft.revision}\n"
+            f"Ответьте на это сообщение новой подписью. Начало «{caption_prefix(draft.login)}» добавлю автоматически.\n\n"
+            f"Текущая подпись\n{escape(draft.caption)}",
+            reply_markup=ForceReply(input_field_placeholder="Новая подпись"),
+        )
+    elif action == "download":
+        await query.answer()
+        try:
+            await query.message.reply_document(FSInputFile(app.tiktok.file(draft)))
+        except (OSError, TelegramAPIError):
+            await query.message.reply("MP4 сейчас недоступен.")
+    elif action == "reject":
+        if await app.tiktok.reject(draft):
+            await query.answer("Черновик отклонён.")
+            await _drop_buttons(query)
+        else:
+            await query.answer("Черновик уже обработан.")
+    else:
+        await query.answer("Клип будет отправлен автоматически.")
 
 
 @owner.message(Command("process"))

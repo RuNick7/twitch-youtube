@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /srv
 COPY requirements.txt .
 # Сегменты VOD идут на YouTube как есть, а ffmpeg (из imageio-ffmpeg, ~80 МБ)
-# нужен только для вертикальных Shorts из клипов
+# нужен для рендера Shorts и TikTok из клипов и обработки аудио
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Только для тестов: ffprobe проверяет загруженные ролики. Код приложения тест

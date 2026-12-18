@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import parse_qs, urlsplit
 
 from .segments import (
     _LOGIN,
@@ -52,6 +53,23 @@ class Clip:
 
 def clip_url(slug: str) -> str:
     return f"https://clips.twitch.tv/{slug}"
+
+
+def parse_clip_slug(link: str) -> str | None:
+    """Принимает только ссылки Twitch. Логин в пути не доказывает авторство клипа."""
+    try:
+        url = urlsplit(link.strip())
+    except ValueError:
+        return None
+    parts = url.path.strip("/").split("/")
+    host = url.netloc.lower()
+    slug = ""
+    if url.scheme in ("http", "https"):
+        if host == "clips.twitch.tv":
+            slug = parse_qs(url.query).get("clip", [""])[0] if parts == ["embed"] else parts[-1]
+        elif host in ("twitch.tv", "www.twitch.tv", "m.twitch.tv", "go.twitch.tv") and parts[-2:-1] == ["clip"]:
+            slug = parts[-1]
+    return slug if re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", slug) else None
 
 
 def parse_clip(node: dict) -> Optional[Clip]:

@@ -7,6 +7,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +74,15 @@ async def fetch_vod_info(vod_id: str) -> VodInfo:
         chapters=list(data.get("chapters") or []),
         playlist_url=data.get("url") if protocol.startswith("m3u8") else None,
     )
+
+
+async def download_clip(link: str, destination: Path, formats: str = "best[height<=1080]/best") -> None:
+    code, _, err = await run(
+        "yt-dlp", "--no-warnings", "-q", "--no-part", "--force-overwrites",
+        "-f", formats, "-o", str(destination), link, timeout=300,
+    )
+    if code != 0 or not destination.exists():
+        raise ToolError(f"клип не скачался: {err.strip()[-300:] or code}")
 
 
 async def list_channel_vods(channel: str, limit: int = 5) -> list[str]:

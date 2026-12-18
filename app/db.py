@@ -139,6 +139,40 @@ class Segment(Base):
     tg_message_id: Mapped[int | None] = mapped_column(BigInteger)
 
 
+class TikTokDraft(Base):
+    __tablename__ = "tiktok_drafts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    clip_id: Mapped[str] = mapped_column(unique=True)
+    slug: Mapped[str]
+    source_login: Mapped[str | None]  # старые записи 5opka
+    source_vod_id: Mapped[str | None]
+    vod_offset: Mapped[int | None]
+    duration: Mapped[float]
+    caption: Mapped[str] = mapped_column(Text)
+    layout: Mapped[str] = mapped_column(default="16x9")
+    revision: Mapped[int] = mapped_column(default=0)
+    status: Mapped[str] = mapped_column(index=True, default="preparing")
+    next_at: Mapped[datetime] = mapped_column(default=utcnow)
+    tg_message_id: Mapped[int | None]
+    buffer_org_id: Mapped[str | None]
+    buffer_channel_id: Mapped[str | None]
+    target_service_id: Mapped[str | None]
+    target_name: Mapped[str | None]
+    asset_id: Mapped[str | None]
+    create_started_at: Mapped[datetime | None]
+    post_id: Mapped[str | None] = mapped_column(unique=True)
+    due_at: Mapped[datetime | None]
+    external_link: Mapped[str | None]
+    media_checks: Mapped[int] = mapped_column(default=0)
+    error: Mapped[str | None] = mapped_column(Text)
+    notice: Mapped[str | None]
+
+    @property
+    def login(self) -> str:
+        return self.source_login or "5opka"
+
+
 class Playlist(Base):
     """Плейлист категории на YouTube-канале: создаётся при первом опубликованном ролике категории."""
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from typing import Coroutine
+from typing import TYPE_CHECKING, Coroutine
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -19,6 +19,9 @@ from .crypto import Vault
 from .db import Segment, Streamer, Vod
 from .ui import render_segment
 from .youtube import YouTubeClient
+
+if TYPE_CHECKING:
+    from .tiktok import TikTok
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +53,7 @@ class App:
     tasks: set[asyncio.Task] = field(default_factory=set)
     warned: set[str] = field(default_factory=set)  # о чём уже сообщали в этом запуске, чтобы не повторяться
     report_username: str = ""
+    tiktok: TikTok | None = None
 
     @property
     def owner_id(self) -> int | None:

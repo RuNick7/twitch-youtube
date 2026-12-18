@@ -26,6 +26,7 @@ from .retitle import Applier
 from .shorts import ShortsScout
 from .streamers import watched
 from .thumbs import Thumbnailer
+from .tiktok import TikTok
 from .tools import update_ytdlp, ytdlp_version
 from .watcher import TitleTracker, Watcher
 from .worker import Worker
@@ -88,6 +89,8 @@ async def main() -> None:
         app.spawn(Analyst(app).run())  # без ключей нейросетей просто ждёт
         app.spawn(Applier(app).run())
         app.spawn(Thumbnailer(app).run())
+        app.tiktok = TikTok(app)
+        app.spawn(app.tiktok.run())
         # Shorts можно включить отдельному стримеру, поэтому клипы проверяются всегда
         app.spawn(ShortsScout(app).run())
         if settings.watch_interval_sec > 0:
