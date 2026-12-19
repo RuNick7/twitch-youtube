@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import AsyncGenerator
 
@@ -95,19 +95,28 @@ class ShortsScout:
             except asyncio.TimeoutError:
                 pass
 
+    async def scan_tiktok(self, login: str) -> datetime:
+        return await self.app.tiktok.discover(login, lambda: self._popular(login, {}))
+
+    async def run_tiktok(self) -> None:
+        checks = dict.fromkeys(self.app.tiktok.accounts, utcnow())
+        while checks:
+            login = min(checks, key=checks.__getitem__)
+            await asyncio.sleep(max(0, (checks[login] - utcnow()).total_seconds()))
+            try:
+                checks[login] = await self.scan_tiktok(login)
+            except BufferError as exc:
+                log.warning("TikTok %s: %s", login, exc)
+                checks[login] = utcnow() + timedelta(hours=1)
+            except Exception:
+                self.client = None
+                log.exception("Не удалось проверить клипы для TikTok %s", login)
+                checks[login] = utcnow() + timedelta(minutes=10)
+
     async def scan(self) -> int:
         """Ставит в очередь новые клипы всех стримеров и возвращает, сколько Shorts добавлено (вместе с пропущенными)."""
         app = self.app
         clips_by_login: dict[str, list[Clip]] = {}
-        if app.tiktok:
-            for login in app.tiktok.accounts:
-                try:
-                    await app.tiktok.discover(login, await self._popular(login, clips_by_login))
-                except BufferError as exc:
-                    log.warning("TikTok %s: %s", login, exc)
-                except Exception:
-                    self.client = None
-                    log.exception("Не удалось проверить клипы для TikTok %s", login)
         async with app.sessions() as session:
             streamers = await all_streamers(session, connected=True, watched=True)
             stored = list((await session.scalars(select(Segment).where(Segment.kind == SHORT))).all())

@@ -1,7 +1,7 @@
 import json
 import unittest
 from base64 import b64encode
-from datetime import timedelta
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -15,7 +15,7 @@ from pydantic import SecretStr
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.buffer import API_URL, UPLOAD_URL, BufferError
+from app.buffer import API_URL, UPLOAD_URL, WEEKDAYS, BufferError, BufferQueue, Target
 from app.clips import Clip
 from app.config import Settings
 from app.context import App
@@ -24,6 +24,31 @@ from app.shorts import ShortsScout
 from app.tiktok import TikTok, caption_prefix, caption_text
 
 CAPTION_PREFIX = caption_prefix("5opka")
+QUEUE_LIMIT = "Scheduled posts limit reached. You have 10 scheduled posts out of 10 allowed."
+
+
+def queue_response(org, channel, service, service_id, slot, occupied=(), capacity=10):
+    return {
+        "account": {"organizations": [{"id": org, "limits": {"scheduledPosts": capacity}}]},
+        "channel": {
+            "id": channel, "organizationId": org, "service": service, "serviceId": service_id,
+            "name": "@operator", "timezone": "UTC", "postingSchedule": [
+                {"day": WEEKDAYS[slot.weekday()], "paused": False, "times": [slot.strftime("%H:%M")]},
+            ],
+        },
+        "posts": {"edges": [{"node": {"dueAt": due.isoformat()}} for due in occupied]},
+    }
+
+
+class BufferQueueTest(unittest.TestCase):
+    def test_schedule_uses_local_weekdays_and_skips_an_occupied_minute(self):
+        now = datetime(2026, 12, 19, 20, 45, tzinfo=timezone.utc)
+        busy = datetime(2026, 12, 19, 21, 0, 3, tzinfo=timezone.utc)
+        queue = BufferQueue(
+            Target("org", "channel", "account", "@operator"), ZoneInfo("Europe/Moscow"),
+            {"sun": (time(0, 0), time(2, 0))}, (busy,), 10,
+        )
+        self.assertEqual(queue.next_slot(now), datetime(2026, 12, 19, 23, 0, tzinfo=timezone.utc))
 
 
 class TikTokTest(unittest.IsolatedAsyncioTestCase):
@@ -52,6 +77,7 @@ class TikTokTest(unittest.IsolatedAsyncioTestCase):
         self.processing_checks = 1
         self.upload_error = False
         self.create_error = False
+        self.create_error_message = "Post rejected"
         self.create_timeout = False
         self.search_visible = True
         self.post_status = "scheduled"
@@ -60,6 +86,9 @@ class TikTokTest(unittest.IsolatedAsyncioTestCase):
         self.service = "tiktok"
         self.service_id = "account"
         self.now_slot = utcnow().isoformat()
+        self.queue_slot = (utcnow() + timedelta(minutes=12)).replace(second=0, microsecond=0)
+        self.occupied = []
+        self.capacity = 10
 
     def buffer_response(self, request: httpx.Request) -> httpx.Response:
         self.assertEqual(request.headers["Authorization"], "Bearer buffer-test")
@@ -84,7 +113,15 @@ class TikTokTest(unittest.IsolatedAsyncioTestCase):
             "externalLink": "https://www.tiktok.com/@operator/video/123",
             "error": {"message": "Test publication failure"} if self.post_status == "error" else None,
         }
-        if "query TikTokChannels" in query:
+        if "query TikTokQueue" in query:
+            self.assertEqual(variables, {
+                "channel": "channel", "limit": 10,
+                "posts": {"organizationId": "org", "filter": {"channelIds": ["channel"],
+                                                             "status": ["scheduled", "sending"]}},
+            })
+            data = queue_response("org", "channel", self.service, self.service_id,
+                                  self.queue_slot, self.occupied, self.capacity)
+        elif "query TikTokChannels" in query:
             self.assertEqual(variables, {"org": "org"})
             data = {"channels": [{"id": "channel", "service": self.service, "name": "@operator",
                                   "serviceId": self.service_id}]}
@@ -104,7 +141,7 @@ class TikTokTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(post_input["text"].startswith(CAPTION_PREFIX))
             if self.create_timeout:
                 raise httpx.ReadTimeout("response lost", request=request)
-            result = {"message": "Post rejected"} if self.create_error else {"post": post}
+            result = {"message": self.create_error_message} if self.create_error else {"post": post}
             data = {"createPost": result}
         elif "query TikTokFindPost" in query:
             self.searches += 1
@@ -324,10 +361,97 @@ class TikTokTest(unittest.IsolatedAsyncioTestCase):
         with patch("app.shorts.client_id", new=AsyncMock(return_value="twitch")), patch(
             "app.shorts.popular_clips", new=AsyncMock(return_value=nodes),
         ) as popular:
-            self.assertEqual(await scout.scan(), 0)  # 0 YouTube Shorts
+            await scout.scan_tiktok("5opka")
             popular.assert_awaited_once_with(self.app.http, "5opka", "twitch")
         self.assertEqual((await self.tiktok.get(1)).slug, "best")
         self.assertIsNone(await self.tiktok.get(2))
+
+    async def test_full_queue_blocks_auto_selection_and_manual_upload(self):
+        first = utcnow() + timedelta(minutes=8)
+        self.occupied = [first + timedelta(hours=i) for i in range(10)]
+        self.capacity = 100
+        fetch = AsyncMock()
+        next_check = await self.tiktok.discover("5opka", fetch)
+        self.assertEqual(next_check, first + timedelta(minutes=1))
+        fetch.assert_not_awaited()
+        self.assertIsNone(await self.tiktok.get(1))
+
+        draft = await self.prepare()
+        await self.tick()
+        await self.tick()
+        waiting = await self.tiktok.get(draft.id)
+        self.assertEqual(waiting.status, "confirmed")
+        self.assertEqual(as_utc(waiting.next_at), next_check)
+        self.assertEqual((self.uploads, self.creates), (0, 0))
+
+    async def test_occupied_slot_skips_selection_until_next_available_slot(self):
+        self.occupied = [self.queue_slot]
+        fetch = AsyncMock()
+        now = utcnow()
+        next_check = await self.tiktok.discover("5opka", fetch)
+        self.assertGreaterEqual(next_check, now + timedelta(hours=6))
+        self.assertLess(next_check, now + timedelta(hours=6, seconds=2))
+        fetch.assert_not_awaited()
+
+    async def test_near_slot_prefers_fresh_eligible_clip_and_recovers_old_queue_rejection(self):
+        now = utcnow()
+        fresh = Clip("fresh", "Fresh", "Clip", 100, 25, now - timedelta(minutes=15))
+        old = Clip("old", "Old", "Clip", 12000, 25, now - timedelta(days=2))
+        unpopular = Clip("weak", "Weak", "Clip", 99, 25, now)
+        draft, _ = await self.tiktok._add("5opka", fresh)
+        await self.tiktok._change(
+            draft, status="failed", asset_id="previous-upload", error=QUEUE_LIMIT,
+        )
+        fetch = AsyncMock(return_value=[old, fresh, unpopular])
+        await self.tiktok.discover("5opka", fetch)
+        await self.tiktok.discover("5opka", fetch)
+        fetch.assert_awaited_once()
+        recovered = await self.tiktok.get(draft.id)
+        self.assertEqual(recovered.status, "preparing")
+        self.assertEqual(as_utc(recovered.auto_slot_at), self.queue_slot)
+        self.assertIsNone(recovered.asset_id)
+        self.assertIsNone(await self.tiktok.get(draft.id + 1))
+
+    async def test_auto_draft_does_not_upload_if_slot_was_taken_during_preview(self):
+        draft, _ = await self.tiktok._add(
+            "5opka", Clip("clip", "Slug", "Title", 200, 30), auto_slot_at=self.queue_slot,
+        )
+        mp4 = self.tiktok.file(draft)
+        mp4.parent.mkdir(exist_ok=True)
+        mp4.write_bytes(b"mp4 data")
+        await self.tick()
+        await self.tick()
+        self.occupied = [self.queue_slot]
+        await self.tick()
+        self.assertEqual((await self.tiktok.get(draft.id)).status, "deferred")
+        self.assertEqual((self.uploads, self.creates), (0, 0))
+
+    async def test_queue_limit_create_race_waits_without_reconciling_or_repeating(self):
+        draft = await self.prepare()
+        self.create_error = True
+        self.create_error_message = QUEUE_LIMIT
+        await self.send()
+        saved = await self.tiktok.get(draft.id)
+        self.assertEqual(saved.status, "confirmed")
+        self.assertIsNone(saved.create_started_at)
+        self.assertIsNone(saved.post_id)
+        self.assertFalse(await self.tiktok.tick())
+        self.assertEqual((self.creates, self.searches), (1, 0))
+
+    async def test_rechecks_smaller_plan_limit_before_create_post(self):
+        self.capacity = 3
+        self.processing_checks = 0
+        draft = await self.prepare()
+        await self.tick()
+        await self.tick()
+        self.assertEqual(self.uploads, 1)
+        first = utcnow() + timedelta(hours=1)
+        self.occupied = [first + timedelta(hours=i) for i in range(3)]
+        await self.tick()
+        self.assertEqual(self.creates, 0)
+        saved = await self.tiktok.get(draft.id)
+        self.assertEqual(saved.status, "confirmed")
+        self.assertEqual(as_utc(saved.next_at), first + timedelta(minutes=1))
 
     async def test_manual_validates_broadcaster_and_deduplicates(self):
         node = {"id": "clip", "slug": "Slug", "title": "Title", "durationSeconds": 20,
@@ -393,7 +517,7 @@ class TikTokTest(unittest.IsolatedAsyncioTestCase):
         })
         tiktok = TikTok(self.app)
         with self.assertRaisesRegex(BufferError, "назначен другому стримеру"):
-            await tiktok.discover("zakvielchannel", [])
+            await tiktok.discover("zakvielchannel", AsyncMock())
         self.assertEqual(self.uploads, 0)
 
     async def check_routing(self, invalid_login=None):
@@ -421,9 +545,13 @@ class TikTokTest(unittest.IsolatedAsyncioTestCase):
             payload = json.loads(request.content)
             query, variables = payload["query"], payload["variables"]
             post = {"id": post_id, "channelId": channel, "schedulingType": "automatic", "status": "sent"}
-            if "TikTokChannels" in query:
+            service = "instagram" if login == invalid_login else "tiktok"
+            if "TikTokQueue" in query:
+                self.assertEqual(variables["channel"], channel)
+                self.assertEqual(variables["posts"]["organizationId"], org)
+                data = queue_response(org, channel, service, account, self.queue_slot)
+            elif "TikTokChannels" in query:
                 self.assertEqual(variables, {"org": org})
-                service = "instagram" if login == invalid_login else "tiktok"
                 data = {"channels": [{"id": channel, "service": service, "serviceId": account, "name": f"@{account}"}]}
             elif "TikTokAsset" in query:
                 self.assertEqual(variables, {"input": {"organizationId": org, "ids": [asset]}})
@@ -452,7 +580,13 @@ class TikTokTest(unittest.IsolatedAsyncioTestCase):
         with patch("app.shorts.client_id", new=AsyncMock(return_value="twitch")), patch(
             "app.shorts.popular_clips", side_effect=popular,
         ):
-            await ShortsScout(self.app).scan()
+            scout = ShortsScout(self.app)
+            for login in sources:
+                if login == invalid_login:
+                    with self.assertRaises(BufferError):
+                        await scout.scan_tiktok(login)
+                else:
+                    await scout.scan_tiktok(login)
         async with self.app.sessions() as session:
             drafts = (await session.scalars(select(TikTokDraft))).all()
         expected = [account for login, account in sources.items() if login != invalid_login]

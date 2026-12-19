@@ -150,6 +150,7 @@ class TikTokDraft(Base):
     vod_offset: Mapped[int | None]
     duration: Mapped[float]
     caption: Mapped[str] = mapped_column(Text)
+    auto_slot_at: Mapped[datetime | None]  # для автоматически выбранного клипа
     layout: Mapped[str] = mapped_column(default="16x9")
     revision: Mapped[int] = mapped_column(default=0)
     status: Mapped[str] = mapped_column(index=True, default="preparing")

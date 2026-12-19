@@ -92,7 +92,10 @@ async def main() -> None:
         app.tiktok = TikTok(app)
         app.spawn(app.tiktok.run())
         # Shorts можно включить отдельному стримеру, поэтому клипы проверяются всегда
-        app.spawn(ShortsScout(app).run())
+        scout = ShortsScout(app)
+        app.spawn(scout.run())
+        if app.tiktok.accounts:
+            app.spawn(scout.run_tiktok())
         if settings.watch_interval_sec > 0:
             app.spawn(Watcher(app).run())
         if settings.title_poll_sec > 0:

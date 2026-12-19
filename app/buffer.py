@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 from base64 import b64encode
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -15,6 +16,9 @@ API_URL = "https://api.buffer.com"
 UPLOAD_URL = "https://uploads.buffer.com/uploads"
 UPLOAD_LIMIT = 100 * 1024**2  # один запрос tus
 POST_FIELDS = "id channelId status schedulingType dueAt externalLink error { message }"
+TARGET_FIELDS = "id service serviceId name displayName isDisconnected isLocked isQueuePaused"
+MAX_QUEUED_POSTS = 10
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
 class BufferError(RuntimeError):
@@ -27,12 +31,51 @@ class PostRejected(BufferError):
     """Buffer явно отклонил createPost и не создал пост."""
 
 
+def is_queue_limit(message: str | None) -> bool:
+    return "scheduled posts limit reached" in (message or "").lower()
+
+
 @dataclass(frozen=True)
 class Target:
     organization_id: str
     channel_id: str
     service_id: str
     name: str
+
+
+@dataclass(frozen=True)
+class BufferQueue:
+    target: Target
+    timezone: ZoneInfo
+    schedule: dict[str, tuple[time, ...]]
+    occupied: tuple[datetime | None, ...]
+    capacity: int
+
+    @property
+    def full(self) -> bool:
+        return len(self.occupied) >= self.capacity
+
+    def next_slot(self, now: datetime) -> datetime | None:
+        """Ближайшее свободное время из недельного расписания канала, в UTC."""
+        if not any(self.schedule.values()):
+            return None
+        occupied = {value.replace(second=0, microsecond=0) for value in self.occupied if value is not None}
+        today = now.astimezone(self.timezone).date()
+        # Даже при одном слоте в неделю n занятых дат не блокируют n+1 недель.
+        for offset in range(7 * (len(occupied) + 1) + 1):
+            day = today + timedelta(days=offset)
+            for clock in self.schedule.get(WEEKDAYS[day.weekday()], ()):
+                wall_time = datetime.combine(day, clock)
+                slot = wall_time.replace(tzinfo=self.timezone).astimezone(timezone.utc)
+                if slot > now and slot not in occupied and slot.astimezone(self.timezone).replace(tzinfo=None) == wall_time:
+                    return slot
+        return None
+
+    def capacity_check_at(self, now: datetime) -> datetime:
+        checks = [now + timedelta(hours=6)]
+        for due in self.occupied:
+            checks.append(due + timedelta(minutes=1) if due and due > now else now + timedelta(minutes=30))
+        return min(checks)
 
 
 class BufferClient:
@@ -70,14 +113,16 @@ class BufferClient:
 
     async def target(self, organization_id: str, channel_id: str) -> Target:
         data = await self._graphql(
-            """query TikTokChannels($org: OrganizationId!) {
-                channels(input: {organizationId: $org}) {
-                    id service serviceId name displayName isDisconnected isLocked isQueuePaused
-                }
-            }""",
+            f"""query TikTokChannels($org: OrganizationId!) {{
+                channels(input: {{organizationId: $org}}) {{ {TARGET_FIELDS} }}
+            }}""",
             {"org": organization_id},
         )
         channel = next((row for row in data.get("channels", []) if row["id"] == channel_id), None)
+        return self._target(channel, organization_id, channel_id)
+
+    @staticmethod
+    def _target(channel: dict | None, organization_id: str, channel_id: str) -> Target:
         if not channel or channel.get("service", "").lower() != "tiktok":
             raise BufferError("канал TikTok не найден в выбранной организации Buffer")
         if channel.get("isDisconnected") or channel.get("isLocked") or channel.get("isQueuePaused"):
@@ -86,6 +131,39 @@ class BufferClient:
         if not name or not channel.get("serviceId"):
             raise BufferError("Buffer не вернул имя или ID аккаунта TikTok")
         return Target(organization_id, channel_id, channel["serviceId"], name)
+
+    async def queue(self, organization_id: str, channel_id: str) -> BufferQueue:
+        data = await self._graphql(
+            f"""query TikTokQueue($channel: ChannelId!, $posts: PostsInput!, $limit: Int!) {{
+                account {{ organizations {{ id limits {{ scheduledPosts }} }} }}
+                channel(input: {{id: $channel}}) {{
+                    {TARGET_FIELDS} organizationId timezone postingSchedule {{ day paused times }}
+                }}
+                posts(first: $limit, input: $posts) {{ edges {{ node {{ dueAt }} }} }}
+            }}""",
+            {
+                "channel": channel_id, "limit": MAX_QUEUED_POSTS,
+                "posts": {"organizationId": organization_id,
+                          "filter": {"channelIds": [channel_id], "status": ["scheduled", "sending"]}},
+            },
+        )
+        channel = data["channel"]
+        if not channel or (channel["id"], channel["organizationId"]) != (channel_id, organization_id):
+            raise BufferError("Buffer вернул очередь другого канала или организации")
+        target = self._target(channel, organization_id, channel_id)
+        org = next((org for org in data["account"]["organizations"] if org["id"] == organization_id), None)
+        if org is None:
+            raise BufferError("Buffer не вернул лимит для выбранной организации")
+        schedule = {
+            entry["day"]: tuple(sorted(time.fromisoformat(value) for value in entry["times"]))
+            for entry in channel["postingSchedule"] if not entry["paused"]
+        }
+        due_dates = tuple(
+            datetime.fromisoformat(node["dueAt"]).astimezone(timezone.utc) if node.get("dueAt") else None
+            for node in (edge["node"] for edge in data["posts"]["edges"])
+        )
+        return BufferQueue(target, ZoneInfo(channel["timezone"]), schedule, due_dates,
+                           min(MAX_QUEUED_POSTS, org["limits"]["scheduledPosts"]))
 
     async def upload(self, path: Path, organization_id: str) -> dict:
         size = path.stat().st_size
