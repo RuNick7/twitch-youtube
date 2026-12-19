@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from html import escape
 from pathlib import Path
@@ -14,7 +15,7 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, ReplyParameters
 from sqlalchemy import and_, or_, select, text, update
 
-from .buffer import BufferClient, BufferError, PostRejected, Target
+from .buffer import BufferClient, BufferError, PostRejected, Target, is_queue_limit
 from .clips import Clip, choose, clip_url, parse_clip, parse_clip_slug
 from .config import BufferAccount
 from .context import App
@@ -31,6 +32,7 @@ CAPTION_LIMIT = 2200
 LAYOUTS = {LANDSCAPE: "16:9", PORTRAIT: "9:16"}
 SOURCE_NAMES = {"5opka": "5opka", "zakvielchannel": "Заквиель", "t2x2": "T2x2"}
 ACTIVE = ("confirmed", "creating", "queued")
+IN_FLIGHT = ("preparing", "review", "confirmed", "creating")
 LABELS = {
     "preparing": "готовится предпросмотр",
     "review": "готовится автоматическая отправка",
@@ -40,9 +42,12 @@ LABELS = {
     "published": "опубликован",
     "rejected": "отклонён",
     "failed": "завершился ошибкой",
+    "deferred": "отложен до свободного слота Buffer",
 }
 BEFORE_SLOT = timedelta(minutes=5)
 AFTER_SLOT = timedelta(minutes=1)
+PREPARE_BEFORE_SLOT = timedelta(minutes=20)
+SCHEDULE_REFRESH = timedelta(hours=6)
 
 
 class TikTokAction(CallbackData, prefix="tt"):
@@ -67,6 +72,12 @@ def _known_clip(draft: TikTokDraft) -> Clip:
     return Clip(
         draft.clip_id, draft.slug, "", 0, draft.duration,
         vod_id=draft.source_vod_id, vod_offset=draft.vod_offset,
+    )
+
+
+def _auto_retryable(draft: TikTokDraft) -> bool:
+    return draft.post_id is None and (
+        draft.status == "deferred" or (draft.status == "failed" and is_queue_limit(draft.error))
     )
 
 
@@ -139,31 +150,45 @@ class TikTok:
             raise ValueError(reason)
         draft, created = await self._add(login, clip)
         parked = draft.source_login is None and draft.status in ("preparing", "review")
-        retryable = draft.status == "failed" and draft.post_id is None
+        retryable = draft.status in ("failed", "deferred") and draft.post_id is None
         if not created and draft.clip_id == clip.id and (parked or retryable):
             created = await self._change(
                 draft, source_login=login, status="preparing", revision=draft.revision + 1, asset_id=None, media_checks=0,
-                create_started_at=None, error=None, notice=None, next_at=utcnow(),
+                auto_slot_at=None, create_started_at=None, error=None, notice=None, next_at=utcnow(),
             )
         return draft, created
 
-    async def discover(self, login: str, clips: list[Clip]) -> int:
+    async def discover(self, login: str, load_clips: Callable[[], Awaitable[list[Clip]]]) -> datetime:
+        """Готовит один свежий клип перед ближайшим свободным слотом и возвращает срок следующей проверки."""
+        now = utcnow()
+        retry = now + timedelta(minutes=5)
         account = self._account(login)
         async with self.app.sessions() as session:
             streamer = await find_streamer(session, login)
             if streamer and streamer.removed_at:
-                return 0
+                return now + SCHEDULE_REFRESH
             known = (await session.scalars(select(TikTokDraft).where(self._source_rows(login)))).all()
-        candidates = choose(clips, self.app.settings.tiktok_min_views, [_known_clip(draft) for draft in known])
-        eligible = [clip for clip in candidates if not await self._skip_reason(login, clip)]
-        if not eligible:
-            return 0
-        await self._buffer(account).target(account.organization_id, account.channel_id)
-        added = 0
-        for clip in eligible:
-            _, created = await self._add(login, clip)
-            added += created
-        return added
+        if any(draft.source_login == login and draft.status in IN_FLIGHT for draft in known):
+            return retry
+        queue = await self._buffer(account).queue(account.organization_id, account.channel_id)
+        if queue.full:
+            return queue.capacity_check_at(now)
+        slot = queue.next_slot(now)
+        if slot is None:
+            return now + SCHEDULE_REFRESH
+        if slot > now + PREPARE_BEFORE_SLOT:
+            return min(slot - PREPARE_BEFORE_SLOT, now + SCHEDULE_REFRESH)
+
+        clips = await load_clips()
+        claimed = [_known_clip(draft) for draft in known if not _auto_retryable(draft)]
+        candidates = choose(clips, self.app.settings.tiktok_min_views, claimed)
+        candidates.sort(key=lambda clip: as_utc(clip.created_at) if clip.created_at else now - timedelta(days=8),
+                        reverse=True)
+        for clip in candidates:
+            if not await self._skip_reason(login, clip):
+                await self._add(login, clip, auto_slot_at=slot)
+                break
+        return retry
 
     async def _skip_reason(self, login: str, clip: Clip) -> str | None:
         async with self.app.sessions() as session:
@@ -177,22 +202,45 @@ class TikTok:
         current = TikTokDraft.source_login == login
         return or_(current, TikTokDraft.source_login.is_(None)) if login == "5opka" else current
 
-    async def _add(self, login: str, clip: Clip) -> tuple[TikTokDraft, bool]:
+    async def _add(self, login: str, clip: Clip, *, auto_slot_at: datetime | None = None) -> tuple[TikTokDraft, bool]:
         async with self.app.sessions() as session, session.begin():
             # Сериализуем проверку пересечения и вставку, в том числе для двух разных slug.
             await session.execute(text("BEGIN IMMEDIATE"))
+            if auto_slot_at is not None:
+                taken = await session.scalar(select(TikTokDraft).where(
+                    TikTokDraft.source_login == login,
+                    or_(
+                        TikTokDraft.status.in_(IN_FLIGHT),
+                        and_(TikTokDraft.auto_slot_at == auto_slot_at, TikTokDraft.status.in_(("queued", "published"))),
+                    ),
+                ).limit(1))
+                if taken:
+                    return taken, False
             stored = (await session.scalars(select(TikTokDraft).where(or_(
                 TikTokDraft.clip_id == clip.id,
                 and_(self._source_rows(login), TikTokDraft.source_vod_id == clip.vod_id) if clip.span else False,
             )))).all()
+            deferred = None
             for draft in stored:
+                if auto_slot_at is not None and _auto_retryable(draft):
+                    if draft.clip_id == clip.id:
+                        deferred = draft
+                    continue
                 if not choose([clip], 0, [_known_clip(draft)]):
                     return draft, False
-            draft = TikTokDraft(
-                source_login=login, clip_id=clip.id, slug=clip.slug, source_vod_id=clip.vod_id, vod_offset=clip.vod_offset,
-                duration=clip.duration, caption=caption_text(login, clip.title)[:CAPTION_LIMIT],
-            )
-            session.add(draft)
+            if deferred is None:
+                draft = TikTokDraft(
+                    source_login=login, clip_id=clip.id, slug=clip.slug, source_vod_id=clip.vod_id,
+                    vod_offset=clip.vod_offset, duration=clip.duration, auto_slot_at=auto_slot_at,
+                    caption=caption_text(login, clip.title)[:CAPTION_LIMIT],
+                )
+                session.add(draft)
+            else:
+                draft = deferred
+                draft.source_login, draft.auto_slot_at = login, auto_slot_at
+                draft.status, draft.revision, draft.next_at = "preparing", draft.revision + 1, utcnow()
+                draft.asset_id, draft.media_checks, draft.create_started_at = None, 0, None
+                draft.error, draft.notice = None, None
         self.wake.set()
         return draft, True
 
@@ -289,6 +337,10 @@ class TikTok:
         return True
 
     async def _prepare(self, draft: TikTokDraft) -> None:
+        now = utcnow()
+        if draft.auto_slot_at is not None and as_utc(draft.auto_slot_at) <= now:
+            await self._wait_for_slot(draft, now)
+            return
         account = self._account(draft.login)
         target = await self._buffer(account).target(account.organization_id, account.channel_id)
         path = self.file(draft)
@@ -355,7 +407,7 @@ class TikTok:
         )
         card = (
             f"{escape(draft.caption)}\n\n{heading}\nАккаунт TikTok → <b>{escape(target.name)}</b>\n\n"
-            f"Бот автоматически отправит клип в Buffer через {window} с. До отправки можно изменить или отклонить клип."
+            f"На правки или отмену есть {window} с. Клип автоматически отправится, когда в очереди Buffer будет место."
         )
         fits_caption = len(card.encode("utf-16-le")) <= 2048
         message = await self.app.bot.send_video(
@@ -369,13 +421,39 @@ class TikTok:
         return message.message_id
 
     async def _send_to_buffer(self, draft: TikTokDraft) -> None:
+        now = utcnow()
+        auto_slot = as_utc(draft.auto_slot_at) if draft.auto_slot_at else None
+        if auto_slot is not None and auto_slot <= now:
+            await self._wait_for_slot(draft, now)
+            return
         account = self._account_for_draft(draft)
         buffer = self._buffer(account)
-        target = await buffer.target(account.organization_id, account.channel_id)
+        if draft.asset_id:
+            asset = await buffer.asset(account.organization_id, draft.asset_id)
+            if asset["status"] == "processing":
+                if draft.media_checks >= 15:
+                    raise BufferError("истекло время обработки видео в Buffer")
+                delay = min(60, 10 * 2 ** draft.media_checks)
+                await self._change(
+                    draft, media_checks=draft.media_checks + 1, next_at=utcnow() + timedelta(seconds=delay),
+                )
+                return
+            if asset["status"] != "ready" or asset.get("type") != "video":
+                raise BufferError("Buffer не смог обработать видео")
+
+        queue = await buffer.queue(account.organization_id, account.channel_id)
+        target = queue.target
         if (target.organization_id, target.channel_id, target.service_id) != (
             draft.buffer_org_id, draft.buffer_channel_id, draft.target_service_id,
         ):
             raise BufferError("целевой аккаунт изменился после предпросмотра")
+        now = utcnow()
+        if queue.full:
+            await self._wait_for_slot(draft, queue.capacity_check_at(now))
+            return
+        if auto_slot is not None and queue.next_slot(now) != auto_slot:
+            await self._wait_for_slot(draft, now)
+            return
         if draft.asset_id is None:
             asset = await buffer.upload(self.file(draft), target.organization_id)
             # Сохраняем ID до опроса медиа и создания поста, чтобы пережить перезапуск.
@@ -387,16 +465,6 @@ class TikTok:
                 next_at=utcnow() + timedelta(seconds=5 if asset.get("status") == "processing" else 0),
             )
             return
-
-        asset = await buffer.asset(target.organization_id, draft.asset_id)
-        if asset["status"] == "processing":
-            if draft.media_checks >= 15:
-                raise BufferError("истекло время обработки видео в Buffer")
-            delay = min(60, 10 * 2 ** draft.media_checks)
-            await self._change(draft, media_checks=draft.media_checks + 1, next_at=utcnow() + timedelta(seconds=delay))
-            return
-        if asset["status"] != "ready" or asset.get("type") != "video":
-            raise BufferError("Buffer не смог обработать видео")
 
         started = utcnow()
         # Это единственный переход, после которого разрешён createPost. После сбоя выполняем только поиск.
@@ -410,10 +478,19 @@ class TikTok:
             post = await buffer.create_post(target.channel_id, draft.caption, draft.asset_id)
             await self._accept_post(draft, post)
         except PostRejected as exc:
-            await self._fail(draft, f"Buffer отклонил постановку в очередь: {exc}")
+            if is_queue_limit(str(exc)):
+                await self._wait_for_slot(draft, utcnow() + timedelta(minutes=5))
+            else:
+                await self._fail(draft, f"Buffer отклонил постановку в очередь: {exc}")
         except (BufferError, KeyError, TypeError, ValueError) as exc:
             log.warning("Ответ createPost для TikTok #%s не подтверждён: %s", draft.id, exc)
             await self._change(draft, next_at=utcnow())
+
+    async def _wait_for_slot(self, draft: TikTokDraft, retry_at: datetime) -> None:
+        await self._change(
+            draft, status="deferred" if draft.auto_slot_at else "confirmed",
+            asset_id=None, media_checks=0, create_started_at=None, next_at=retry_at,
+        )
 
     async def _reconcile(self, draft: TikTokDraft) -> None:
         buffer = self._buffer(self._account_for_draft(draft))
